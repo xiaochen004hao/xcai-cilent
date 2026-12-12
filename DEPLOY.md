@@ -1,78 +1,127 @@
-# 免费部署教程
+# 免费部署教程（2026-12 更新）
 
-本机器人是 **Node.js + WebSocket 长连接**架构，部署形态分两类：
+本机器人是 **Node.js + WebSocket 长连接**架构：进程要 7×24 常驻，主动连 `wss://chat-api.kuke.ink` 收消息。
+所以选平台的唯一标准是「能不能一直跑着一个进程」，能跑就功能 100%，不能跑就只能退化成轮询。
 
-| 形态 | 平台 | 实时性 | 上手难度 |
-|---|---|---|---|
-| 长连接 | **Hugging Face Spaces**（推荐免费） / Oracle 免费 VPS / 自家电脑 | 实时 | 中 |
-| 轮询 | **Vercel**（`api/poll.mjs` 已内置） | 取决于触发间隔（建议 1 分钟） | 低 |
+| 方案 | 形态 | 实时性 | 成本 | 状态持久 |
+|---|---|---|---|---|
+| **A. Render 免费实例 + UptimeRobot 保活**（当前推荐，已实测） | 长连接 | 毫秒级 | 免费 | ❌ 重启丢 |
+| **B. Oracle Cloud Always Free**（最稳） | 长连接 | 毫秒级 | 免费（需绑卡验证） | ✅ 可持久 |
+| C. Vercel 轮询 + 外部定时器 | 轮询 | 最多 1 分钟延迟 | 免费 | ❌ 冷启动丢 |
 
-> ❌ PythonAnywhere 跑不了：只支持 Python，没有 Node.js 运行时，免费版也无常驻进程。
+> 2026 年已经失效的路子见文末「不可用方案」，别再照旧教程折腾。
 
 ---
 
-## 方案 A：Vercel 轮询（最简单，5 分钟搞定）
+## 方案 A：Render 免费 Web Service + UptimeRobot 保活（推荐）
 
-**原理**：Vercel 是 Serverless，撑不起 WebSocket。`GET /api/poll` 每次被触发时用 REST 把各群新消息拉回来处理（`lastIds` 断点续拉不丢消息）。
+**原理**：仓库自带 `Dockerfile`，Render 免费实例直接跑容器，WebSocket 正常开。
+唯一问题是免费实例 **15 分钟没有入站请求就休眠**——休眠会断开 WebSocket，机器人失联。
+用一个每 5 分钟的 HTTP 监控持续请求健康端点即可续命，实例就一直活着。
 
 **步骤**：
 
-1. 把整个项目推到 GitHub 仓库（**`.env` 不要传**，`.gitignore` 已排除）
-2. [vercel.com](https://vercel.com) → 用 GitHub 登录 → `Add New → Project` → 选中仓库 → `Deploy`
-3. 部署页 `Environment Variables` 里添加（必填两个）：
-   - `XCAI_BOT_KEY` = 你的机器人 Key（kcb_li… 那个）
+1. 把整个项目推到 GitHub（`.env` 不要传，`.gitignore` 已排除；`.state`、`node_modules` 同样被排除）
+2. Render 控制台 → `+ New` → **Web Service** → 连接 GitHub 仓库
+3. 表单填写：
+   - **Language**：自动识别为 `Docker`（根目录有 `Dockerfile`）
+   - **Branch**：`main`
+   - **Region**：`Singapore（Southeast Asia）`，国内访问延迟最低
+   - **Instance Type**：`Free`（0.1 CPU / 512 MB）
+   - **Health Check Path**：`/`（`src/cli.js` 对任意路径都返回 200 JSON）
+   - **Auto-Deploy**：`On Commit`
+4. **Environment Variables** 只填必填项：
+   - `XCAI_BOT_KEY` = 机器人 Key（`kcb_li…`）
    - `CHATGLM_REFRESH_TOKEN` = chatglm 的 refresh token（`.env` 里的值）
-   - 可选：`XCAI_BGM_*`（降级）、`XCAI_POLL_KEY`（防别人乱刷 poll 端点）
-4. 重新 Deploy 一次让环境变量生效，访问 `https://你的域名/api/poll`，看到 `{"ok":true,...}` 即成功
-5. **接定时触发**（否则没人来触发它就永远不收消息）：
-   - [cron-job.org](https://cron-job.org)（免费）→ 新建任务 → 每 1 分钟 → URL 填 `https://你的域名/api/poll` → 保存
-   - （Vercel Pro 用户可直接用 `vercel.json` 里已配好的每分钟 cron，不用外部定时器）
+   - 可选 `XCAI_LOG_LEVEL=info`（不设默认会刷 debug 日志）
+   - **不要设 `PORT`**：Render 自动注入，`src/cli.js` 会读它并起健康检查端口
+5. 点 **Deploy Web Service**，等状态变 `Live`
+6. 浏览器访问 `https://你的服务名.onrender.com/`，返回 `{"ok":true,"uptime":…,"sessions":…}` 即成功
+7. **接保活监控（必做）**：[UptimeRobot](https://uptimerobot.com) 免费版 → 新建 HTTP(s) 监控：
+   - URL：`https://你的服务名.onrender.com/`（注意别把中文标点复制进去）
+   - 间隔：**5 分钟**（免费版最快值，必须小于 15 分钟休眠阈值）
+   - 保存后状态为 **Up** 即完成
+8. 看 Render 的 **Logs** 确认：`机器人身份 : XCAI (#…)`、`健康检查端口 : …`、`已启动，等待群消息事件`
 
-**已知限制**：`.state` 存 Serverless 临时目录，冷启动后 GLM 会话 id 重开（记忆重头）、私聊宣传重发一次；GLM 凭证轮换的结果也会丢，**每隔几天要更新一次 Vercel 里的 `CHATGLM_REFRESH_TOKEN`**（从本地 `.state/state.json` 或日志里拿新值）。这是 Serverless 的固有代价，介意就用方案 B。
+**已知限制**：
+- **750 实例小时/月**：单实例跑满一个月约 730 小时，刚好够；别在同一 workspace 再开第二个免费服务
+- **休眠**：监控停掉 15 分钟后实例就睡，机器人失联；监控是必需品不是可选项
+- **重启丢状态**：免费实例的文件系统在重启/重部署/休眠后清空，`.state` 丢失 → GLM 会话记忆从头开始、私聊宣传重发一次；功能不坏，只是“失忆”
+- 免费实例可能被平台随时重启（`KukeDriver` 自带重连，不用管）
+
+**常见问题**：
+- **Build 卡在 `npm install`**：`package-lock.json` 里依赖地址锁到了 `registry.npmmirror.com`，海外节点可能超时。改用官方源重新生成锁文件再推：
+  `npm config set registry https://registry.npmjs.org` → 删掉 `package-lock.json` → `npm install --package-lock-only`
+- **Live 但机器人不回话**：看 Logs 是否 `机器人 Key 自检失败`，多半是 Key 复制带了空格或已被重置
+- **进程反复重启（OOM）**：512 MB 偏紧，可在 Render 提升实例规格（付费档）
 
 ---
 
-## 方案 B：Hugging Face Spaces（免费 + 实时长连接，推荐）
+## 方案 B：Oracle Cloud Always Free（最稳，需绑卡验证）
 
-**原理**：HF Spaces 免费版能跑 Docker 容器（CPU 2 核 16G），WebSocket 随便开。机器人逻辑不受影响，功能 100%。
+Oracle 有 "Always Free" 档：AMD 微型机（1C1G）+ ARM（最高 4C24G），**永久免费**，不扣款，只需绑卡验证。
+这是三档里唯一「功能完整 + 状态持久 + 真免费 + 无休眠」的，代价是注册和开机要花点时间。
+
+1. [oracle.com/cloud/free](https://www.oracle.com/cloud/free/) 注册（需要一张信用卡做验证）
+2. 开一台 Ubuntu 实例（机器人只发出站连接，入站安全组不用开）
+3. SSH 上去装 Docker：`curl -fsSL https://get.docker.com | sh`
+4. 传项目上去（`git clone` 你的仓库），然后：
+
+```bash
+docker build -t xcai .
+docker run -d --restart=always --env-file .env -v xcai-state:/data xcai
+```
+
+`Dockerfile` 里已设 `XCAI_STATE_DIR=/data`，挂上卷后 GLM 会话 id、轮换后的 token 都不会丢。
+看日志：`docker logs -f <容器id>`，出现 `已启动，等待群消息事件` 即成功。
+
+---
+
+## 方案 C：Vercel 轮询（免费，但有 1 分钟延迟）
+
+**原理**：Vercel 是 Serverless，撑不起常驻 WebSocket。`GET /api/poll` 每次被触发时用 REST 把各会话新消息拉回来处理。
+
+**⚠️ 先改配置**：Vercel **Hobby 计划的 cron 最小间隔是「每天一次」**，仓库里 `vercel.json` 的 `* * * * *` 会让**部署直接失败**。
+用免费版必须先删掉 `vercel.json` 里的整个 `crons` 字段（Pro 用户可保留）。
 
 **步骤**：
 
-1. [huggingface.co](https://huggingface.co) 注册（免费）→ 右上角头像 → `New Space`
-2. Space SDK 选 **Docker**，可见性建议选 **Private**（免费额度一样用）
-3. 把项目里这些文件传上去（网页端 `Files → Add file` 逐个传，或 `git clone` Space 仓库后 push）：
-   `Dockerfile`、`package.json`、`package-lock.json`、`src/`、`assets/`、`tools/`、`vercel.json`（不传也行）、`README.md`
-4. Space 的 `Settings → Variables and secrets` 添加 Secret：
+1. 删掉 `vercel.json` 的 `crons` 后推 GitHub
+2. Vercel → `Add New → Project` → 选中仓库 → `Deploy`
+3. 环境变量：
    - `XCAI_BOT_KEY`
    - `CHATGLM_REFRESH_TOKEN`
-   - `HEALTH_PORT=7860`（必须！Spaces 要求容器监听 7860 端口，否则判定容器挂了；`src/cli.js` 已支持这个变量开健康检查端口）
-   - 其余可选同 `.env.example`
-5. Space 自动构建 → 状态变 `Running` 后，点 `App` 页能看到健康检查返回的 JSON
-6. 看 Logs 页确认：`机器人身份 : XCAI (#123)`、`WebSocket 已连接` 出现即成功
+   - `XCAI_POLL_KEY`（强烈建议，否则任何人都能刷你的端点）
+4. 重新 Deploy 让变量生效，访问 `https://你的域名/api/poll?key=你的POLL_KEY`，看到 `{"ok":true,...}` 即成功
+5. 接外部定时器（每 1 分钟 GET 上面这个地址）：
+   - [cron-job.org](https://cron-job.org) 免费
+   - 或 Cloudflare Workers Cron Trigger（免费账户 5 个，最小间隔 1 分钟，更稳）
 
-**注意事项**：
-- **日志是公开的**（Private Space 只有你能看）——即便如此代码里所有 key/凭证都已脱敏（`kcb_li…Tg53` 这种形式），不会泄露
-- 免费 Space **48 小时无 HTTP 访问会休眠**：机器人一直在收发 WS 消息算活跃，一般不会触发；保险起见用 cron-job.org 每 20 分钟 GET 一次 `https://你的space名.hf.space/`（健康端点返回 200 即续命）
-- `.state` 同样存在容器临时层，Space 重启（重建/换硬件）会丢 GLM 会话记忆，日常重启不丢
+**体验代价**：
+- 消息最多等近 60 秒才被处理；模型多轮续发时，**每续一句都要再等一分钟**
+- 多个群、多人同时说话会被合批处理，回复顺序可能乱
+- `.state` 在临时目录，冷启动后 GLM 会话记忆重置；**GLM 凭证轮换结果会丢，每隔几天要把本地 `.state/state.json` 里的新 token 更新到 Vercel 环境变量**
+- Hobby 计划条款仅限个人非商业用途
 
 ---
 
-## 方案 C：Oracle Cloud 永久免费 VPS（最稳，进阶）
+## 不可用方案（2026-12 核实）
 
-Oracle Cloud 有"Always Free"档：1 台 AMD 微型机（1C1G）+ 4 核 ARM（24G 内存），**永久免费**，跑 Docker 绰绰有余。
-
-1. [oracle.com/cloud/free](https://www.oracle.com/cloud/free/) 注册（需要一张信用卡做验证，不扣款）
-2. 开一台 Ubuntu 实例（记得开放出站全部、入站不用开——机器人是出站连接）
-3. SSH 上去：`curl -fsSL https://get.docker.com | sh` 装 Docker
-4. 传项目上去（git clone 你的 GitHub 私有仓库），`docker compose` 或 `docker run -d --env-file .env -v xcai-state:/data xcai`
-5. 从此 7×24 常驻，状态持久化在卷里，什么都不丢
-
-**这是三档里唯一"功能完整 + 状态持久 + 真免费 + 无休眠"的**，代价是注册要信用卡 + 搭建半小时。
+| 平台 | 结论 |
+|---|---|
+| **Hugging Face Docker Spaces** | 2026 年起 Gradio/Docker Space 需要 **PRO 付费**，免费账号只能开 static 和 2 个 ZeroGPU Gradio |
+| **goormIDE / goorm.io** | 2025-10-30 已整体关停；接替产品 Arkain 免费仅 50 credits/月（micro 规格约 25 小时），不够常驻 |
+| **PythonAnywhere** | 只有 Python 运行时，无 Node，免费版也无常驻进程 |
+| **Fly.io** | 新账号已无免费额度，仅 $1 试用信用 |
+| **Railway Free** | 每月 $1 额度，约等于 6 天 0.5GB 内存 |
+| **Google Cloud Run** | 免费额度按请求计费，常驻约 200 小时就耗尽，且需账单账户 |
+| **Koyeb Free** | 0.1 vCPU / 512 MB，1 小时无流量缩容到 0，无持久卷，跑本机器人很吃力 |
+| **ClawCloud Run** | 免费额度（$5/月）本身可用，但国内网络经常打不开控制台，能否注册看线路 |
 
 ---
 
 ## 选择建议
 
-- **先玩起来** → 方案 A（Vercel + cron-job.org），5 分钟上线，接受记忆会重置
-- **长期用、想要全部功能** → 方案 B（HF Spaces），免费拿 90% 体验
-- **认真运营** → 方案 C（Oracle VPS），一劳永逸
+- **现在想免费跑起来** → 方案 A（Render + UptimeRobot），已实测跑通，5 分钟上线，接受重启失忆
+- **要长期稳定、不想管监控** → 方案 B（Oracle VPS），一劳永逸
+- **只要偶尔能用、能接受 1 分钟延迟** → 方案 C（Vercel 轮询）
