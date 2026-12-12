@@ -1,0 +1,9 @@
+node_modules
+.state
+.env
+.env.example
+test
+_diag
+research
+*.md
+.git

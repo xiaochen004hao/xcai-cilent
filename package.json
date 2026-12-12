@@ -1,0 +1,24 @@
+{
+  "name": "xcai-bot-js",
+  "version": "1.0.0",
+  "description": "XCAI 群聊机器人的纯 JS 实现（从 Gandi3/Scratch 项目移植，可直接运行）",
+  "type": "module",
+  "main": "src/index.js",
+  "bin": {
+    "xcai": "src/cli.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node src/cli.js",
+    "demo": "node src/cli.js --demo",
+    "test": "node --test test/*.test.mjs"
+  },
+  "license": "MIT",
+  "private": true,
+  "dependencies": {
+    "pyodide": "^0.27.7",
+    "ws": "^8.23.2"
+  }
+}
