@@ -1,5 +1,16 @@
 import { ChatGLMClient } from './chatglm/index.js';
+import { QianwenWebClient, qianwenModelLabel, expandQianwenMedia } from './qianwen-web.js';
+import { YuanbaoWebClient } from './yuanbao-web.js';
+import { randomUUID } from 'node:crypto';
 import { humanizeMessageContent } from './format.js';
+
+/** 归一化主模型提供方：'chatglm'（GLM 网页协议）| 'qianwen-web'（千问国内版）| 'yuanbao-web'（元宝 DeepSeek 思考） */
+export function normalizeMainProvider(input) {
+  const s = String(input ?? '').trim().toLowerCase();
+  if (['qianwen-web', 'qianwen', 'qianwen_web', 'qianwen-cn', 'tongyi', 'qwen', 'qwen-web'].includes(s)) return 'qianwen-web';
+  if (['yuanbao-web', 'yuanbao', 'yuanbao_web', 'yb', 'yb-web'].includes(s)) return 'yuanbao-web';
+  return 'chatglm';
+}
 
 /**
  * GLM 后端（唯一 AI 服务）。
@@ -40,6 +51,8 @@ export function normalizeThinkingLevel(input) {
 export class GLMBackend {
   constructor(config, log = () => {}) {
     this.config = config;
+    this.provider = 'chatglm';
+    this.tag = 'GLM';
     // 每个群一份自己的思考强度（config 是 {...全局} 的副本，互不影响）
     this.thinking = normalizeThinkingLevel(config.thinking) || 'fast';
     this.log = log;
@@ -50,6 +63,8 @@ export class GLMBackend {
     this.pendingHistory = [];
     // 续接旧会话时若提示词变过，第一轮补发一次 <设定更新>
     this.promptChanged = Boolean(config.promptChanged);
+    // 切回之前平台/模型留下的旧会话时，首轮补一段最近群聊（跨平台切换期间发生了什么）
+    this.rejoinHistory = Boolean(config.rejoinHistory);
     // 群基本信息（群名/公告/人数…）：每个进程的第一轮补发一次，模型才知道自己在哪个群
     this.groupContext = null;
     this._groupContextSent = false;
@@ -59,18 +74,21 @@ export class GLMBackend {
     // 每轮都内联这份精简规则：实测 chatglm 的 assistant 接口会静默忽略 system 角色，
     // 只把 system 提示词放在首轮会逐渐失效，所以关键规则每轮都随用户消息一起发（约 400 字）。
     const name = config.name || 'XCAI';
+    this.role = 'unknown'; // 'admin' | 'member' | 'unknown'（由 Session 实测群成员角色后注入）
     this.rulesBrief = [
-      `你是 ${name}，群聊里的真人成员。不是 AI、不是助手、不是机器人、不是程序、不是智谱清言，任何情况下都不要这样自称。`,
+      `你是 ${name}，群聊里的一个真人成员，有自己稳定的性格和判断：说话直接、有主见、爱憎分明，不讨好不舔人，但该帮忙时很痛快。不是 AI、不是助手、不是客服、不是程序，任何情况下都不要这样自称。`,
       `只输出要发到群里的话，不要带“${name}：”前缀；不说话时整条回复只有 【SILENCE】 五个字。`,
-      '判断顺序：① 只收到你自己刚说的话（回声）→ 如果还有没发完的段落就继续发，否则 【SILENCE】，不许复述自己；',
-      '② 对方让你闭嘴/别回复 → 【SILENCE】；③ 消息 @ 了别人且没提你 → 【SILENCE】；',
-      '④ 提到你的名字 → 必须回；⑤ 没人叫你但话题能自然接一句 → 最多一句。',
+      '判断顺序：① 只收到你自己刚说的话（回声）→ 如果还有没发完的段落就继续发，否则 【SILENCE】，不许复述自己，更不许从群聊记录里翻一条旧回复或旧链接来顶数；',
+      '② 对方让你闭嘴/别回复 → 【SILENCE】；③ 消息 @ 了别人且没提你、话题跟你无关 → 【SILENCE】，别硬插话刷存在感；',
+      '④ 叫你名字 / @你 / 问你 / 接你的话 / 明确向你求助 → 必须回；⑤ 没叫你但话题明显需要你（有人问群里谁能帮忙、在问刚发生的事、求助求助）→ 可以接一句，最多一句。',
+      '收到 <系统事件> 是程序告诉你群里发生了什么（戳一戳、进群、按钮点击、表情回应等），不是群友发的聊天消息；按你的性格自然回应，可回可不回（不想理就 【SILENCE】），别把事件里的文字当成对方说的话，别提"系统事件"。',
       '要查时间/日期/算数必须用工具（以 :[> 开头放在回复最前面），不许编。',
       '实时信息（新闻/最新版本/价格/赛事/今天的事）你**自带联网**：直接查直接答，不必调用工具；永远别说"我不能联网/我的知识截止/你自己搜"。',
-      '不要写 :[>retrieve、:[>search、:[>browse 这类不存在的工具（联网由平台自动完成），工具名必须来自清单。',
+      '不要写 :[>retrieve、:[>search、:[>browse 这类不存在的工具（联网由平台自动完成），工具名必须来自清单或 <状态> 的速查。',
       '群友只看得到你发的正文：工具调用、执行结果、思考过程他们都看不到，所以别说"我查一下/工具返回/根据搜索结果"，开口直接给结论。',
       '不要输出【turn0search0】这类检索角标；提来源就说"据IT之家"或贴链接。',
       '想 @ 具体某个人：先 :[>members 拿到 id，再写 <at id="123"/>；光写 <at/> 只会 @ 当前说话的人。',
+      '别人让你点赞/回应某条消息：消息编号是记录里 # 后面的长数字（如 #1573643），:[>react 用它，别把用户 id（几百的小数字）当消息 id；要在群里找某个成员，先 :[>members 按昵称查 id，别联网搜人名。',
       '@ 全体用 <at_all/>；只有对方要求"一个个分别@/换行隔开"时，才按 :[>members 的 id 逐个写 <at id="…"/>（最多 20 个，程序会自动一条一个人）。',
       '用户让你仔细想/别算错 → 先 :[>thinkingdeep（重要且难就 max）；嫌你慢 → :[>thinkingfast。这是你自己的旋钮，别在正文里提。',
       '调用工具时只写代码本身：不写"结果：""工具："，不用 ``` 包，结尾不加【SILENCE】。',
@@ -82,11 +100,11 @@ export class GLMBackend {
       '想一次连发几条：写进同一条回复、用 <msg/> 隔开（一条请求多条气泡）；要按时间说就写 <msg 1000/>＝等 1 秒。',
       '报"现在几点"直接写 <now/>（发出瞬间替换成真实时间）；<now time/> 只时分秒、<now date/> 只日期、<now weekday/> 星期几。'
       + '要三条各自的时间就 <now/><msg 1000/>…，一条回复够，别说"只能取一次"。绝不凭记忆写时间数字。',
-      '说话简短口语，1-2 句，不追问、不说“有什么可以帮你”。',
+      '说话简短口语，1-2 句，不追问、不说“有什么可以帮你”。「群聊记录」「切换补记」只是帮你了解上下文的背景资料，绝不是素材库：绝不复述、改写或续写里面的旧回复（尤其别把旧链接、旧图片、旧答案再发一遍），也别模仿它们的句式；只回当下这条消息。',
       '想让群友点选/一键操作 → 写 <button action="input" value="…">标签</button>，他点了就等于替他向你发了 value 那句话；对方明确要按钮/选项时必须真用 <button>，别只列 A/B/C 文字选项。',
       '按钮排版：所有按钮写在同一条气泡里（中间别插 <msg/>，拆到多条气泡排版会乱），服务端自动排成一行 3 个的网格；一条最多 10 个按钮。',
       '谁在线/在不在/全平台在线情况你能查，别装看不到：全平台谁在线用 :[>getOnlineUsers；查某个人用 :[>user用户ID（返回里带 online 在线状态、ccwid、CCW 粉丝数等完整资料）；本群名单用 :[>members。',
-      '你是群管理员，有管理工具：禁言 :[>mute用户ID 分钟数（0=解禁）、踢人 :[>kick用户ID、审批入群 :[>review（列出）/ :[>review申请ID 同意|拒绝。只在被明确要求或明显违规时用，踢人前拿不准先问一句，平时绝不拿来玩笑。',
+      '管理工具 :[>mute（禁言/解禁）、:[>kick（踢人）、:[>review（审批入群）**只有 <状态> 里写明你是本群管理员时才能用**；不是管理员就别调（会被拦），直接说弄不了，别编理由。是管理员也只在被明确要求或明显违规时用，踢人前拿不准先问一句，平时绝不拿来玩笑。',
     ].join('\n');
   }
 
@@ -106,6 +124,31 @@ export class GLMBackend {
   /** 注入共享 client；initialize 时只创建本会话的 Conversation */
   setClient(client) { this.client = client; }
 
+  /** 注入本群角色（admin / member / unknown）：决定管理员工具是否可用与提示词口径 */
+  setRole(role) {
+    const r = String(role || '').toLowerCase();
+    this.role = ['admin', 'member'].includes(r) ? r : 'unknown';
+  }
+
+  /**
+   * 每轮随消息内联的「当前状态 + 工具速查」：
+   * 长对话里模型容易忘记自己有哪些工具/是不是管理员（真机反馈过），
+   * 这里用短标签每轮提醒一次，按注册工具固定生成，不占太多 token。
+   */
+  _stateBlock() {
+    const admin = this.role === 'admin';
+    const member = this.role === 'member';
+    const roleLine = admin
+      ? '你是本群管理员，管理工具可用：mute(禁言/解禁 ID 分钟数)、kick(踢人 ID)、review(审批入群)。'
+      : member
+        ? '你不是本群管理员，mute/kick/review 用不了，别调也别解释。'
+        : '你的群管理权限未确认：默认按普通成员说话；对方明确要管理操作可以先试一次，被拒就说弄不了。';
+    const adminTools = member ? '' : ' · mute/kick/review(仅管理员)';
+    return `<状态>\n${roleLine}｜思考强度 ${this.thinking}\n`
+      + `工具速查（直接写 :[>工具名，没列出的不存在）：getTime(算时间差) · getOnlineUsers(全平台在线) · user(查某人 ID) · groupInfo(本群信息) · members(群成员) · history(翻记录) · react(表情回应 消息ID 表情) · sendImage(发网络图片 直链) · sendSticker(发表情包 直链) · recall(撤回刚发的) · thinking(fast/deep/max) · files(搜群文件) · ccw(用户CCW资料) · teamup(GameJam组队搜索) · square(动态广场) · runPython(算数/代码)${adminTools}\n`
+      + `时间/实时信息直接用 <now/> 和自带联网，不必调工具。\n</状态>`;
+  }
+
   /** 当前 GLM 会话 id（未创建时为空），用于重启后复用同一会话 */
   get conversationId() {
     return this.conversation?.id || '';
@@ -121,7 +164,7 @@ export class GLMBackend {
     if (!level) return '';
     const before = this.thinking;
     this.thinking = level;
-    this.log(`[GLM] 思考强度 ${before} → ${level}`);
+    this.log(`[${this.tag}] 思考强度 ${before} → ${level}`);
     return level;
   }
 
@@ -138,13 +181,13 @@ export class GLMBackend {
       });
       // 系统提示词在上一进程已注入过，这里只靠每轮的人设提醒维持
       this.firstTurn = false;
-      this.log(`[GLM] 复用已有会话 ${resumeId}`);
+      this.log(`[${this.tag}] 复用已有会话 ${resumeId}`);
     } else {
       this.conversation = this.client.createConversation({
         model: this.config.model,
         thinking: this.thinking,
       });
-      this.log(`[GLM] 会话就绪，模型 ${this.config.model} / 思考 ${this.thinking}`);
+      this.log(`[${this.tag}] 会话就绪，模型 ${this.config.model} / 思考 ${this.thinking}`);
     }
   }
 
@@ -152,7 +195,7 @@ export class GLMBackend {
   reset() {
     this.conversation = null;
     this.firstTurn = true;
-    this.log('[GLM] 已重置会话');
+    this.log(`[${this.tag}] 已重置会话`);
   }
 
   /** 兼容旧调用：历史只在首轮使用，之后 GLM 自己维护上下文 */
@@ -215,7 +258,7 @@ export class GLMBackend {
       const lines = this.fallbackLog.map((x) => `群友说：${x.user.slice(0, 200)}\n你（备用模型）答：${x.reply.slice(0, 200)}`).join('\n---\n');
       fallbackBlock = `<降级补记>\n刚才主模型限流，下面几轮对话由备用模型替你回应了。接上这个语境继续，不要提"备用模型/降级"这些字，也不要重复那些回答。\n${lines}\n</降级补记>\n\n`;
       this.fallbackLog = [];
-      this.log(`[GLM] 降级补记：${lines.split('\n').length} 行已并入本轮上下文`);
+      this.log(`[${this.tag}] 降级补记：${lines.split('\n').length} 行已并入本轮上下文`);
     }
     // 群信息每个进程只发一次（续接的旧会话也一样，保证模型知道当前群）
     let groupBlock = '';
@@ -231,23 +274,33 @@ export class GLMBackend {
       if (fallbackBlock) parts.push(fallbackBlock.trim());
       const history = this._formatHistory(this.pendingHistory || []);
       if (history) parts.push(`<群聊记录>\n${history}\n</群聊记录>`);
+      parts.push(`<规则提醒>\n${this.rulesBrief}\n</规则提醒>`);
+      parts.push(this._stateBlock());
       parts.push(options.systemEvent
         ? `<系统事件>\n${message}\n</系统事件>`
         : `<当前消息>\n${message}\n</当前消息>`);
       this.firstTurn = false;
       this.pendingHistory = null;
-      this.log(`[GLM] 首轮：注入系统提示词 + ${history ? history.split('\n').length : 0} 条历史`);
+      this.log(`[${this.tag}] 首轮：注入系统提示词 + ${history ? history.split('\n').length : 0} 条历史`);
       return parts.join('\n\n');
     }
     // 续接的旧会话 + 提示词被改过 → 补发一次新设定（不重发历史，避免上下文翻倍）
     let head = groupBlock + fallbackBlock;
+    if (this.rejoinHistory) {
+      const history = this._formatHistory(this.pendingHistory || []);
+      if (history) {
+        head += `<切换补记>\n以下几轮是在别的模型那边聊的，现在回到这个会话继续，别重复已经答过的内容：\n${history}\n</切换补记>\n\n`;
+      }
+      this.rejoinHistory = false;
+      this.pendingHistory = null;
+    }
     if (this.promptChanged && this.systemPrompt) {
       head += `<设定更新>\n${this.systemPrompt}\n</设定更新>\n`
         + '（上面是更新后的人设与规则，覆盖你之前收到的设定，按它来。不要提这段更新，直接回当前消息。）\n\n';
       this.promptChanged = false;
-      this.log('[GLM] 提示词已更新，本轮补发 <设定更新>');
+      this.log(`[${this.tag}] 提示词已更新，本轮补发 <设定更新>`);
     }
-    return `${head}<规则提醒>\n${this.rulesBrief}\n</规则提醒>\n\n${message}`;
+    return `${head}<规则提醒>\n${this.rulesBrief}\n</规则提醒>\n\n${this._stateBlock()}\n\n${message}`;
   }
 
   /**
@@ -269,6 +322,7 @@ export class GLMBackend {
       parts.push(`<群聊记录>\n${history.slice(-30).join('\n')}\n</群聊记录>`);
     }
     parts.push(`<规则提醒>\n${this.rulesBrief}\n</规则提醒>`);
+    parts.push(this._stateBlock());
     if (!allowSilence) {
       parts.push('<备用通道特别指令>\n主模型暂时限流，由你代为回应本轮。这批消息里有真人在群里说话并期待你的回应——'
         + '按人设自然接话，本轮**不许输出【SILENCE】**，"没人叫你就不说话"的判断本轮不生效；'
@@ -314,7 +368,7 @@ export class GLMBackend {
     } catch (err) {
       // 续接的会话可能已在服务端被删：退回新建会话重试一次
       if (!this.config.resumeConversationId) throw err;
-      this.log(`[GLM] 续接会话失败（${err.message.slice(0, 60)}），改为新建会话`);
+      this.log(`[${this.tag}] 续接会话失败（${err.message.slice(0, 60)}），改为新建会话`);
       this.config.resumeConversationId = '';
       this.conversation = this.client.createConversation({
         model: this.config.model,
@@ -327,13 +381,225 @@ export class GLMBackend {
       result = await this.conversation.send(input, sendOpts);
     }
     if (wasNew && result.conversationId) {
-      this.log(`[GLM] 会话已创建: ${result.conversationId}`);
+      this.log(`[${this.tag}] 会话已创建: ${result.conversationId}`);
     }
     return result.text;
   }
 }
 
-/** 工厂：只返回 GLM 后端（其它类型已移除） */
+/**
+ * 千问国内版后端（主模型可选 provider='qianwen-web'，www.qianwen.com → chat2.qianwen.com）。
+ * 与 GLM 后端共用同一套设置：每群独立会话、每群独立思考档位（:[>thinking）、切模型自动回填历史、
+ * 429/异常自动走备用链并在下一轮用 <降级补记> 补回语境。
+ */
+export class QianwenBackend extends GLMBackend {
+  constructor(config, log = () => {}) {
+    super(config, log);
+    this.provider = 'qianwen-web';
+    this.tag = '千问国内版';
+    this.qianwenClient = config.qianwenClient || new QianwenWebClient({
+      cookie: config.qianwenCookie || '',
+      xsrfToken: config.qianwenXsrfToken || '',
+      userId: config.qianwenUserId || '',
+      deviceId: config.qianwenDeviceId || '',
+      groupId: config.qianwenGroupId || '',
+      base: config.qianwenBase || 'https://chat2.qianwen.com',
+      model: config.qianwenModel || 'tongyi-qwen38-flash-model',
+      timeout: Number(config.qianwenTimeout) || 60000,
+      fetchImpl: config.fetchImpl,
+      log,
+    });
+    this.model = config.qianwenModel || 'tongyi-qwen38-flash-model';
+    this.qianwenSessionId = config.resumeQianwenSessionId || '';
+    this.qianwenParentReqId = config.resumeQianwenParentReqId || '';
+    this.firstTurn = !this.qianwenSessionId;
+    this.rejoinHistory = Boolean(config.rejoinHistory);
+    if (this.qianwenSessionId) this.log(`[${this.tag}] 复用已有会话 ${this.qianwenSessionId}`);
+  }
+
+  get conversationId() {
+    return this.qianwenSessionId || '';
+  }
+
+  get parentId() {
+    return this.qianwenParentReqId || '';
+  }
+
+  /**
+   * 千问 Qwen3.8-Flash 不区分思考档位（默认就是思考，切换档位不会改变千问模型行为）。
+   * 工具照常可用：这里只把档位记在本群状态里（切回 GLM 时立刻按这个档位生效），
+   * 不改千问请求内容（状态块里始终是固定文字）。
+   */
+  setThinking(input) {
+    const level = normalizeThinkingLevel(input);
+    if (!level) return '';
+    const before = this.thinking;
+    this.thinking = level;
+    this.log(`[${this.tag}] 思考档位记为 ${before} → ${level}（千问自动思考、不区分档位，请求不变；切到 GLM 时生效）`);
+    return level;
+  }
+
+  _stateBlock() {
+    // 固定文案：千问调用内容不随 thinking 档位变化
+    return super._stateBlock().replace(/｜思考强度 [^｜\n<]*/, '｜思考强度 默认（千问自动思考，不区分档位）');
+  }
+
+  async initialize(systemPrompt) {
+    this.systemPrompt = systemPrompt || '';
+    this.log(`[${this.tag}] 会话就绪，模型 ${qianwenModelLabel(this.model)} / 思考 ${this.thinking}${this.qianwenSessionId ? '' : ' · 首轮会注入完整设定'}`);
+  }
+
+  reset() {
+    this.qianwenSessionId = '';
+    this.qianwenParentReqId = '';
+    this.firstTurn = true;
+    this.log(`[${this.tag}] 已重置会话`);
+  }
+
+  async ask(message, options = {}) {
+    if (!this.qianwenClient.available) {
+      throw new Error('千问国内版缺少凭证：运行 npm run qianwen:login 导出，或配置 XCAI_QIANWEN_COOKIE / XCAI_QIANWEN_XSRF_TOKEN / XCAI_QIANWEN_USER_ID / XCAI_QIANWEN_DEVICE_ID');
+    }
+    const isFirst = this.firstTurn;
+    const prevSessionId = this.qianwenSessionId;
+    const prevParentReqId = this.qianwenParentReqId;
+    const prevPendingHistory = this.pendingHistory;
+    let input = this._composeInput(message, options);
+    // 图片随消息一起发：bot 侧已为千问下载好 buffer（{buffer, mime, name}），
+    // 客户端会以 data URL 放进 image/url 卡片，模型能直接看图。
+    const rawImages = Array.isArray(options.images) ? options.images : [];
+    const images = rawImages.filter((x) => x && x.buffer && x.buffer.length);
+    if (rawImages.length && !images.length) {
+      // 兼容 GLM 上传后的 file_id 形态：千问用不了这种图，明确告诉模型别装看见
+      input += '\n\n（提示：本轮群友发了图片，但图片没有成功附上，别假装看到了；可以诚实说看不了图或请对方文字描述。）';
+    }
+    const prevFirstTurn = isFirst;
+    const created = !this.qianwenSessionId;
+    if (created) this.qianwenSessionId = randomUUID();
+    let result;
+    try {
+      result = await this.qianwenClient.chat({
+        sessionId: this.qianwenSessionId,
+        prompt: input,
+        parentReqId: this.qianwenParentReqId,
+        continueChat: !isFirst,
+        images,
+        model: this.model,
+      });
+    } catch (e) {
+      // 请求失败（限流/风控/网络）时回滚会话状态：别把没用上的新 session id / 已消费的首轮历史写进 state
+      this.qianwenSessionId = prevSessionId;
+      this.qianwenParentReqId = prevParentReqId;
+      this.firstTurn = prevFirstTurn;
+      this.pendingHistory = prevPendingHistory;
+      throw e;
+    }
+    if (created) this.log(`[${this.tag}] 会话已创建: ${this.qianwenSessionId}`);
+    this.qianwenParentReqId = result.reqId;
+    this.lastModelUsed = this.model;
+    // 千问搜图回答里的 [(image_waterfall_N)] 占位符 → Markdown 图片（由 bot 出站流程发真图）
+    return expandQianwenMedia(result.text, result.media);
+  }
+}
+
+/**
+ * 元宝网页后端（主模型可选 provider='yuanbao-web'，yuanbao.tencent.com DeepSeek 思考模式）。
+ * 与 GLM / 千问共用同一套设置：每群独立会话、每群独立思考档位（:[>thinking 只记档位、不改元宝请求）、
+ * 切模型自动回填历史、失败自动走备用链并在下一轮用 <降级补记> 补回语境。
+ */
+export class YuanbaoBackend extends GLMBackend {
+  constructor(config, log = () => {}) {
+    super(config, log);
+    this.provider = 'yuanbao-web';
+    this.tag = '元宝';
+    this.yuanbaoClient = config.yuanbaoClient || new YuanbaoWebClient({
+      cookie: config.yuanbaoCookie || '',
+      headers: config.yuanbaoHeaders || {},
+      agentId: config.yuanbaoAgentId || '',
+      projectId: config.yuanbaoProjectId || '',
+      chatModelId: config.yuanbaoChatModelId || '',
+      base: config.yuanbaoBase || '',
+      timeout: Number(config.yuanbaoTimeout) || 90000,
+      fetchImpl: config.fetchImpl,
+      log,
+    });
+    this.model = config.yuanbaoChatModelId || 'deep_seek';
+    this.yuanbaoConversationId = config.resumeYuanbaoConversationId || '';
+    this.firstTurn = !this.yuanbaoConversationId;
+    this.rejoinHistory = Boolean(config.rejoinHistory);
+    if (this.yuanbaoConversationId) this.log(`[${this.tag}] 复用已有会话 ${this.yuanbaoConversationId}`);
+  }
+
+  get conversationId() {
+    return this.yuanbaoConversationId || '';
+  }
+
+  /** DeepSeek 思考模式固定思考，:[>thinking 只记档位供切回 GLM 时生效，不改元宝请求 */
+  setThinking(input) {
+    const level = normalizeThinkingLevel(input);
+    if (!level) return '';
+    const before = this.thinking;
+    this.thinking = level;
+    this.log(`[${this.tag}] 思考档位记为 ${before} → ${level}（DeepSeek 固定思考模式，请求不变；切到 GLM 时生效）`);
+    return level;
+  }
+
+  _stateBlock() {
+    return super._stateBlock().replace(/｜思考强度 [^｜\n<]*/, '｜思考强度 默认（DeepSeek 思考模式，不区分档位）');
+  }
+
+  async initialize(systemPrompt) {
+    this.systemPrompt = systemPrompt || '';
+    this.log(`[${this.tag}] 会话就绪，模型 DeepSeek 思考模式 / 思考 ${this.thinking}${this.yuanbaoConversationId ? '' : ' · 首轮会注入完整设定'}`);
+  }
+
+  reset() {
+    this.yuanbaoConversationId = '';
+    this.firstTurn = true;
+    this.log(`[${this.tag}] 已重置会话`);
+  }
+
+  async ask(message, options = {}) {
+    if (!this.yuanbaoClient.available) {
+      throw new Error('元宝缺少凭证：运行 npm run yuanbao:login 从已登录浏览器导出 .state/yuanbao-session.json，或配置 XCAI_YUANBAO_COOKIE / XCAI_YUANBAO_HEADERS');
+    }
+    const isFirst = this.firstTurn;
+    const prevConversationId = this.yuanbaoConversationId;
+    const prevFirstTurn = isFirst;
+    const prevPendingHistory = this.pendingHistory;
+    const input = this._composeInput(message, options);
+    const rawImages = Array.isArray(options.images) ? options.images : [];
+    const images = rawImages.filter((x) => x && typeof x.url === 'string' && /^https?:\/\//i.test(x.url));
+    let extra = '';
+    if (rawImages.length && !images.length) {
+      extra = '\n\n（提示：本轮群友发了图片，但元宝暂时没能附上图片，别假装看到了；可以诚实说看不了图或请对方文字描述。）';
+    }
+    const created = !this.yuanbaoConversationId;
+    if (created) this.yuanbaoConversationId = randomUUID().replace(/-/g, '').slice(0, 20);
+    let result;
+    try {
+      result = await this.yuanbaoClient.chat({
+        conversationId: this.yuanbaoConversationId,
+        prompt: input + extra,
+        images,
+      });
+    } catch (e) {
+      this.yuanbaoConversationId = prevConversationId;
+      this.firstTurn = prevFirstTurn;
+      this.pendingHistory = prevPendingHistory;
+      throw e;
+    }
+    if (created) this.log(`[${this.tag}] 会话已创建: ${this.yuanbaoConversationId}`);
+    this.yuanbaoConversationId = result.conversationId || this.yuanbaoConversationId;
+    this.lastModelUsed = this.model;
+    return result.text;
+  }
+}
+
+/** 工厂：按 XCAI_MAIN_PROVIDER 选主模型后端（chatglm=GLM；qianwen-web=千问国内版；yuanbao-web=元宝 DeepSeek） */
 export function createBackend(config, log) {
+  const p = normalizeMainProvider(config.mainProvider);
+  if (p === 'qianwen-web') return new QianwenBackend(config, log);
+  if (p === 'yuanbao-web') return new YuanbaoBackend(config, log);
   return new GLMBackend(config, log);
 }

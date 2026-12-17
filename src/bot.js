@@ -1,12 +1,21 @@
 import { loadConfig, loadSystemPrompt, loadToolDefinitions, promptFingerprint, loadFallbackLines, loadPromoText, loadRateLimitLines } from './config.js';
-import { createBackend, GLMBackend, normalizeThinkingLevel } from './ai.js';
+import { createBackend, GLMBackend, normalizeThinkingLevel, normalizeMainProvider } from './ai.js';
 import { OpenAICompatClient } from './openai-compat.js';
+import { QianwenWebClient, qianwenModelLabel } from './qianwen-web.js';
+import { YuanbaoWebClient } from './yuanbao-web.js';
+import { FallbackChain } from './fallback-chain.js';
 import { createToolRunner } from './tools.js';
 import { createLogger, preview, shortId } from './logger.js';
 import { isGuardRefusal, humanizeMessageContent, cleanOutgoingText } from './format.js';
+import { mergeStates, syncWithRemote } from './statesync.js';
+import { GitHubGistStore } from './github-sync.js';
+import { readFileSync, existsSync } from 'node:fs';
+import path from 'node:path';
 
 const RATE_LIMIT_RE = /10061|\b429\b|请求过于频繁/;
 const SILENCE = '【SILENCE】';
+/** 非管理员调用管理工具时的拦截返回（不是 Error，避免模型反复重试同一错误） */
+const ADMIN_DENIED = '（未执行）你不是本群管理员，没有这个权限。直接跟对方说你弄不了，别再去试管理工具，也别向群友解释系统报错。';
 
 /**
  * 「一次回复多条气泡」的分隔符。
@@ -223,6 +232,9 @@ function scanMediaNodes(node, typeHint = '', depth = 0, seen = new Set()) {
 export class XCAIBot {
   constructor(options = {}) {
     this.config = loadConfig(options);
+    // 控制台保存的运行期配置覆盖（.state/runtime.json）：下次启动继续生效
+    const runtime = loadRuntimeOverrides(this.config);
+    if (runtime) Object.assign(this.config, runtime);
     this.log = createLogger({ level: this.config.logLevel, tag: 'XCAI' });
     this.systemPrompt = loadSystemPrompt(this.config);
     // 原始工具清单：模型写出不存在的工具时，原样再发它一次
@@ -233,28 +245,76 @@ export class XCAIBot {
     this.promptHash = promptFingerprint(this.systemPrompt);
     this.driver = null;
     this.sessions = new Map(); // conversationId -> Session
+    // 每个群机器人的角色（admin/member/unknown）：管理员工具门禁 + 每轮状态提示用
+    this._roles = new Map();
+    this._stateDirty = false;
+    // 主模型提供方（XCAI_MAIN_PROVIDER）：chatglm / qianwen-web / yuanbao-web；缺凭证自动回退
+    this.mainProvider = normalizeMainProvider(this.config.mainProvider);
+    // 千问国内版凭证：Cookie + 用户 id + 设备 id（npm run qianwen:login 导出）
+    this.qianwenReady = Boolean(this.config.qianwenCookie && this.config.qianwenUserId && this.config.qianwenDeviceId);
+    if (this.mainProvider === 'qianwen-web' && !this.qianwenReady) {
+      this.log.warn('XCAI_MAIN_PROVIDER=qianwen-web 但未配置千问国内版凭证（运行 npm run qianwen:login 导出 .state/qianwen-session.json），已回退为 chatglm 主模型');
+      this.mainProvider = 'chatglm';
+    }
+    // 元宝凭证：Cookie + 设备签名头（npm run yuanbao:login 导出）
+    this.yuanbaoReady = Boolean(this.config.yuanbaoCookie && Object.keys(this.config.yuanbaoHeaders || {}).length);
+    if (this.mainProvider === 'yuanbao-web' && !this.yuanbaoReady) {
+      this.log.warn('XCAI_MAIN_PROVIDER=yuanbao-web 但未配置元宝凭证（运行 npm run yuanbao:login 导出 .state/yuanbao-session.json），已回退为主模型');
+      this.mainProvider = 'chatglm';
+    }
+    this.config.mainProvider = this.mainProvider;
     // 所有群会话共享一个 GLM 客户端（同一凭证池，避免每群各自 refresh）
-    this.client = GLMBackend.createClient(this.config);
-    this.state = { lastIds: {}, sessions: {} };
+    this.client = (this.config.chatglmRefreshToken || this.config.chatglmCookieString)
+      ? GLMBackend.createClient(this.config)
+      : null;
+    // 共享千问国内版客户端（Cookie+XSRF 鉴权；无需浏览器票据/滑块，凭证有效期以月计）
+    this.qianwenClient = this.qianwenReady
+      ? new QianwenWebClient({
+        cookie: this.config.qianwenCookie || '',
+        xsrfToken: this.config.qianwenXsrfToken || '',
+        userId: this.config.qianwenUserId || '',
+        deviceId: this.config.qianwenDeviceId || '',
+        groupId: this.config.qianwenGroupId || '',
+        base: this.config.qianwenBase || 'https://chat2.qianwen.com',
+        model: this.config.qianwenModel || 'tongyi-qwen38-flash-model',
+        timeout: Number(this.config.qianwenTimeout) || 60000,
+        fetchImpl: this.config.fetchImpl,
+        log: (...a) => this.log.warn('[千问国内版]', ...a),
+      })
+      : null;
+    // 共享元宝客户端（Cookie + 设备签名头；DeepSeek 思考模式）
+    this.yuanbaoClient = this.yuanbaoReady
+      ? new YuanbaoWebClient({
+        cookie: this.config.yuanbaoCookie || '',
+        headers: this.config.yuanbaoHeaders || {},
+        agentId: this.config.yuanbaoAgentId || '',
+        projectId: this.config.yuanbaoProjectId || '',
+        chatModelId: this.config.yuanbaoChatModelId || '',
+        base: this.config.yuanbaoBase || '',
+        timeout: Number(this.config.yuanbaoTimeout) || 90000,
+        fetchImpl: this.config.fetchImpl,
+        log: (...a) => this.log.warn('[元宝]', ...a),
+      })
+      : null;
+    const providerDesc = this.mainProvider === 'qianwen-web'
+      ? `千问国内版 qianwen.com（${qianwenModelLabel(this.config.qianwenModel)}）`
+      : this.mainProvider === 'yuanbao-web'
+        ? '腾讯元宝 yuanbao.tencent.com（DeepSeek 思考模式）'
+        : `chatglm.cn ${this.config.model}`;
+    this.log.info(`主模型提供方: ${providerDesc}`);
+    this.state = { lastIds: {}, sessions: {}, groupSettings: {} };
     this.toolRunner = createToolRunner({
       getOnlineUsers: () => this.driver?.getOnlineUsers?.() ?? '[]',
       getGroupInfo: (cid) => this.driver?.getConversationContext?.(cid) ?? null,
       getMembers: (cid) => this.driver?.getMembers?.(cid) ?? [],
+      listGroupFiles: (cid, opts) => this.driver?.listGroupFiles?.(cid, opts) ?? [],
+      communityApi: (method, p, opts) => this.driver?.communityApi?.(method, p, opts),
       runPythonTimeout: 2000,
       timezone: this.config.timezone,
     });
-    // 主对话限流降级通道（可选）：任意 OpenAI 兼容服务商（DeepSeek/豆包方舟/智谱…），
-    // 配 XCAI_FALLBACK_BASE + XCAI_FALLBACK_KEY 才启用
-    this.fallback = this.config.fallbackKey && this.config.fallbackBase
-      ? new OpenAICompatClient({
-        apiKey: this.config.fallbackKey,
-        base: this.config.fallbackBase,
-        models: this.config.fallbackModels,
-        timeout: Number(this.config.fallbackTimeout) || 20000,
-        fetchImpl: this.config.fetchImpl,
-        log: (...a) => this.log.warn('[降级]', ...a),
-      })
-      : null;
+    // 主对话限流降级通道（可选）：OpenAI 兼容（GLM-4-Flash 等）+ 千问国内版（QianwenWebClient），
+    // 按 XCAI_FALLBACK_PROVIDER 或自动顺序串成 FallbackChain（一家失败换下一家）
+    this.fallback = this._buildFallback();
     // 已发过宣传的会话：内存去重 + 落盘去重（重启也不能再发一遍）
     this._welcomed = new Set();
     this.promo = loadPromoText();
@@ -268,35 +328,529 @@ export class XCAIBot {
     for (const id of Object.keys(this.state.welcomed || {})) this._welcomed.add(String(id));
     this.log.info(`机器人已连接驱动: ${driver.constructor.name}`);
     if (this._welcomed.size) this.log.info(`已发过宣传的私聊会话: ${this._welcomed.size} 个（不再重发）`);
+    // 本地 ↔ 云端 state 同步（configured 才启用）：先拉一次合并完，再开始定时推送
+    if (this._syncConfigured()) {
+      await this.syncState('startup');
+      this._startStateSync();
+    }
   }
 
-  /** 每个群一个独立 Session；重启后按状态文件续接同一个 GLM 会话 */
-  getSession(conversationId) {
-    if (!this.sessions.has(conversationId)) {
-      const saved = this.state?.sessions?.[conversationId] || {};
-      // 有 id 就续接——**不要**因为提示词改过就丢掉会话（那等于每次改设定都清空记忆）。
-      // 提示词变了只影响"要不要补发一份新设定"，会话本身继续用。
-      const resumeId = saved.glmConversationId || '';
-      const promptChanged = Boolean(resumeId && saved.promptHash && saved.promptHash !== this.promptHash);
-      const think = saved.thinking || this.config.thinking;
-      this.log.info(
-        `群 ${conversationId} ⇄ GLM ${resumeId ? shortId(resumeId) : '（新建）'}`
-        + ` · 模型 ${this.config.model} · 思考 ${think}`
-        + (promptChanged ? ' · 提示词已更新，下轮补发设定' : '')
-        + (resumeId ? '' : ' · 首轮会注入完整设定'),
-      );
-      // 传副本：避免后端降级时改到全局配置
-      const backend = createBackend(
-        { ...this.config, thinking: think, resumeConversationId: resumeId, promptChanged },
-        (...a) => this.log.info(`群 ${conversationId}`, ...a),
-      );
-      backend.setClient(this.client);
-      const s = new Session(conversationId, backend, this);
-      this.sessions.set(conversationId, s);
-      return s;
+  /** 是否配置了任一种 state 同步（HTTP 控制台端点 或 GitHub 私密 Gist） */
+  _syncConfigured() {
+    if (this.config.stateSyncUrl && this.config.stateSyncToken) return true;
+    return Boolean(this.config.stateGhToken);
+  }
+
+  /** 同步方式：'http' | 'github' | 'none'（HTTP 端点优先） */
+  syncMode() {
+    if (this.config.stateSyncUrl && this.config.stateSyncToken) return 'http';
+    if (this.config.stateGhToken) return 'github';
+    return 'none';
+  }
+
+  _stateSig(st) {
+    return JSON.stringify({ w: st?.welcomed || {}, l: st?.lastIds || {}, s: st?.sessions || {}, g: st?.groupSettings || {} });
+  }
+
+  /** 初始化/复用一个 GitHub Gist 客户端；本地新建的 gist id 会落到 .state/github-sync.json */
+  _getGitHubStore() {
+    if (this._ghStore) return this._ghStore;
+    let gistId = String(this.config.stateGhGist || '').trim();
+    const file = path.join(path.dirname(this.config.stateFile || ''), 'github-sync.json');
+    if (!gistId && existsSync(file)) {
+      try {
+        const saved = JSON.parse(readFileSync(file, 'utf8'));
+        if (saved?.gistId) gistId = String(saved.gistId);
+      } catch { /* 忽略 */ }
     }
-    this.log.debug(`复用已加载的群会话 ${conversationId}`);
-    return this.sessions.get(conversationId);
+    this._ghStore = new GitHubGistStore({
+      token: this.config.stateGhToken,
+      gistId,
+      fileName: this.config.stateGhFile || 'xcai-state.json',
+      apiBase: this.config.stateGhApi || 'https://api.github.com',
+      fetchImpl: this.config.fetchImpl,
+      log: (...a) => this.log.warn('[GitHub同步]', ...a),
+      onGistId: async (id) => {
+        this.config.stateGhGist = id;
+        try {
+          const { mkdir, writeFile } = await import('node:fs/promises');
+          await mkdir(path.dirname(file), { recursive: true });
+          await writeFile(file, JSON.stringify({ gistId: id, savedAt: new Date().toISOString() }, null, 2), 'utf8');
+        } catch { /* 落盘失败不影响同步 */ }
+        this.log.warn(`已创建 GitHub 私密 Gist，id=${id}。请把 XCAI_STATE_GH_GIST=${id} 填到本机和云端环境变量（否则云端会另建一个）`);
+      },
+    });
+    return this._ghStore;
+  }
+
+  /** GitHub Gist 同步：pull → merge → 有变化就应用并 push */
+  async _syncGithub(reason = '') {
+    const store = this._getGitHubStore();
+    const remote = await store.pull();
+    const local = this.state || {};
+    const merged = remote ? mergeStates(local, remote) : { ...local, updatedAt: new Date().toISOString() };
+    const localHasNew = this._stateSig(merged) !== this._stateSig(local);
+    const wasDirty = Boolean(this._stateDirty);
+    if (localHasNew) {
+      this.applyMergedState(merged, { save: false });
+      this.log.info(`状态同步(GitHub/${reason})：已合并远端 ${Object.keys(merged.sessions || {}).length} 个会话 / ${Object.keys(merged.welcomed || {}).length} 条宣传记录`);
+    }
+    await this.saveState({ skipSyncFlag: true });
+    const needPush = reason === 'startup' || !remote || localHasNew || wasDirty;
+    if (needPush) {
+      const r = await store.push(this.state);
+      if (reason === 'startup' && !r.created) this.log.info(`状态同步(GitHub/${reason})：已与 Gist ${r.id} 对齐`);
+    }
+    this._stateDirty = false;
+    return this.state;
+  }
+
+  // ------------------------------------------------------------------ 状态同步
+  /** 把一份（合并后的）state 应用到内存（不直接覆盖运行中的 GLM 会话，只影响落盘/后续新会话） */
+  applyMergedState(merged, { save = true } = {}) {
+    this.state = { ...merged, promptHash: this.promptHash };
+    for (const id of Object.keys(this.state.welcomed || {})) this._welcomed.add(String(id));
+    // 导入/同步带来不同的会话 id 时，丢弃空闲的旧内存会话，下一条消息按新 id 续接。
+    // 关键：必须按当前后端对应的平台/模型槽位比较——以前拿 GLM id 去比千问会话，每次同步都误删重建（"经常开新对话"）。
+    let dropped = 0;
+    for (const [id, s] of [...this.sessions]) {
+      const saved = merged?.sessions?.[id] || {};
+      const prov = s.backend?.provider || 'chatglm';
+      const model = (prov === 'qianwen-web' || prov === 'yuanbao-web') ? (s.backend?.model || '') : (s.backend?.config?.model || '');
+      const slot = saved.platformSessions?.[`${prov}|${model}`];
+      const metaOk = !saved.aiProvider || (saved.aiProvider === prov && (!saved.aiModel || saved.aiModel === model));
+      const legacyOk = metaOk && (saved.aiProvider === prov);
+      const want = prov === 'qianwen-web'
+        ? (slot?.sessionId || (legacyOk ? saved.qianwenSessionId : '') || '')
+        : prov === 'yuanbao-web'
+          ? (slot?.conversationId || (legacyOk ? saved.yuanbaoConversationId : '') || '')
+          : (slot?.conversationId || (legacyOk ? saved.glmConversationId : '') || '');
+      const cur = s.backend?.conversationId || '';
+      if (want && want !== cur && !s.processing) {
+        this.sessions.delete(id);
+        dropped += 1;
+      }
+    }
+    if (dropped) this.log.info(`状态合并：${dropped} 个空闲会话将在下条消息按同步来的会话 id 续接`);
+    if (save) this.saveState().catch(() => {});
+    return this.state;
+  }
+
+  /** 与云端/另一实例交换并合并 state；成功返回合并后状态，失败只记日志（不打断机器人） */
+  async syncState(reason = '') {
+    if (this._syncing || !this._syncConfigured()) return null;
+    this._syncing = true;
+    try {
+      if (this.syncMode() === 'github') return await this._syncGithub(reason);
+      const merged = await syncWithRemote({
+        url: this.config.stateSyncUrl,
+        token: this.config.stateSyncToken,
+        state: this.state,
+        fetchImpl: this.config.fetchImpl,
+        log: this.log,
+      });
+      this.applyMergedState(merged, { save: false });
+      await this.saveState({ skipSyncFlag: true });
+      this._stateDirty = false;
+      if (reason === 'startup') {
+        const s = merged.sessions || {};
+        this.log.info(`状态同步(${reason})：已合并 ${Object.keys(s).length} 个会话 / ${Object.keys(merged.welcomed || {}).length} 条宣传记录`);
+      } else {
+        this.log.debug(`状态同步(${reason})完成`);
+      }
+      return this.state;
+    } catch (e) {
+      this.log.warn(`状态同步失败（本地状态不受影响）: ${e.message}`);
+      return null;
+    } finally {
+      this._syncing = false;
+    }
+  }
+
+  _startStateSync() {
+    if (this._syncTimer) return;
+    const interval = Math.max(5000, Number(this.config.stateSyncIntervalMs) || 60000);
+    const isGh = this.syncMode() === 'github';
+    this._syncTimer = setInterval(() => {
+      // HTTP 端点模式：有本地变更才推（远端会主动打到本机端点）；GitHub 模式：每轮都拉一次看远端有没有新东西
+      if (this._stateDirty || isGh) this.syncState('interval').catch(() => {});
+    }, interval);
+    this._syncTimer.unref?.();
+    const target = isGh
+      ? `GitHub 私密 Gist ${this._ghStore?.gistId || this.config.stateGhGist || '(首次推送自动创建)'}`
+      : this.config.stateSyncUrl;
+    this.log.info(`状态同步已启用（${isGh ? 'GitHub Gist' : 'HTTP 端点'}）→ ${target}（每 ${Math.round(interval / 1000)}s 同步；同一时间只应有一个实例在收消息）`);
+  }
+
+  // ------------------------------------------------------------------ 群角色 / 管理员门禁
+  /**
+   * 查本群成员，确认机器人自己的角色（owner/admin → admin，其余 → member；查不到 → unknown）。
+   * 匹配优先级：user_id === botUserId → 机器人标记的成员 → 昵称等于机器人名 → 唯一 bot 成员。
+   */
+  async refreshSessionRole(conversationId, { force = false } = {}) {
+    const cid = String(conversationId);
+    const cached = this._roles.get(cid);
+    if (!force && cached && Date.now() - (this._roleAt?.get?.(cid) || 0) < 30000) return cached;
+    let role = 'unknown';
+    try {
+      const members = await this.driver?.getMembers?.(conversationId);
+      if (Array.isArray(members) && members.length) {
+        const meId = this.driver?.botUserId;
+        const nickOf = (m) => m.nickname || m.user?.nickname || m.user?.username || '';
+        const uidOf = (m) => m.user_id ?? m.user?.id ?? m.id;
+        const isBot = (m) => Boolean(m.is_bot || m.user?.is_bot);
+        let mine = meId != null ? members.find((m) => Number(uidOf(m)) === Number(meId)) : null;
+        if (!mine) {
+          const named = members.filter((m) => nickOf(m) === this.config.name);
+          mine = named.find(isBot) || named[0] || null;
+        }
+        if (!mine) {
+          const bots = members.filter(isBot);
+          if (bots.length === 1) mine = bots[0];
+        }
+        if (mine) {
+          const r = String(mine.role || mine.role_code || '').toLowerCase();
+          role = (r === 'owner' || r === 'admin' || r === '管理员' || r === '群主') ? 'admin' : 'member';
+        } else {
+          this.log.debug(`群 ${cid} 成员列表里没找到机器人自己，角色保持 unknown`);
+        }
+      }
+    } catch (e) {
+      this.log.debug(`查询群 ${cid} 机器人角色失败: ${e.message}`);
+    }
+    this._roles.set(cid, role);
+    if (!this._roleAt) this._roleAt = new Map();
+    this._roleAt.set(cid, Date.now());
+    this.sessions.get(cid)?.backend?.setRole?.(role);
+    return role;
+  }
+
+  /**
+   * 控制台运行期改配置：只接受白名单键；数值/布尔/枚举做校验。
+   * - RUNTIME_CONFIG_KEYS 持久化到 .state/runtime.json（重启继续生效）
+   * - fallback* 重新构造备用通道客户端（不持久化密钥）
+   * 返回实际生效的变更对象；非法值抛错（由控制台转 400）。
+   */
+  async applyRuntimeConfig(patch = {}) {
+    if (!patch || typeof patch !== 'object') throw new Error('patch 必须是对象');
+    const applied = {};
+    const persisted = {};
+    const numKeys = ['echoLimit', 'echoWindowMs', 'batchMs', 'multiMsgDelayMs', 'rateLimitCooldownMs', 'rateLimitMaxCooldownMs', 'guardCooldownMs', 'fallbackTimeout'];
+    for (const key of numKeys) {
+      if (patch[key] === undefined || patch[key] === '') continue;
+      const n = Number(patch[key]);
+      if (!Number.isFinite(n) || n < 0) throw new Error(`${key} 必须是非负数字`);
+      this.config[key] = n;
+      applied[key] = n;
+      if (RUNTIME_CONFIG_KEYS.includes(key)) persisted[key] = n;
+    }
+    if (patch.isNetworking !== undefined) {
+      const v = typeof patch.isNetworking === 'string'
+        ? !/^(false|0|no|off)$/i.test(patch.isNetworking.trim())
+        : Boolean(patch.isNetworking);
+      this.config.isNetworking = v;
+      applied.isNetworking = v;
+      persisted.isNetworking = v;
+    }
+    if (patch.thinking !== undefined) {
+      const level = normalizeThinkingLevel(patch.thinking);
+      if (!level) throw new Error('thinking 只能是 fast / deep / max');
+      this.config.thinking = level;
+      applied.thinking = level;
+      persisted.thinking = level;
+      // 只影响没有单独设置思考档位的群（每群覆盖优先）
+      for (const [id, s] of this.sessions) {
+        if (!this.getGroupSettings(id).thinking && s.backend?.setThinking) s.backend.setThinking(level);
+      }
+    }
+    if (patch.model !== undefined) {
+      const m = String(patch.model || '').trim();
+      if (!m || m.length > 60) throw new Error('model 不合法');
+      this.config.model = m;
+      applied.model = m;
+      persisted.model = m;
+      // 只影响没有单独设置模型/提供方的 GLM 群（每群覆盖优先）
+      for (const [id, s] of this.sessions) {
+        const gs = this.getGroupSettings(id);
+        if (gs.provider === 'auto' && !gs.model && s.backend?.provider === 'chatglm' && s.backend?.config) s.backend.config.model = m;
+      }
+    }
+    // 备用通道（可选）
+    let fbTouched = false;
+    if (patch.fallbackBase !== undefined) {
+      this.config.fallbackBase = String(patch.fallbackBase || '').trim();
+      applied.fallbackBase = this.config.fallbackBase;
+      fbTouched = true;
+    }
+    if (patch.fallbackModels !== undefined) {
+      const models = (Array.isArray(patch.fallbackModels) ? patch.fallbackModels : String(patch.fallbackModels || '').split(','))
+        .map((x) => String(x).trim()).filter(Boolean).slice(0, 6);
+      if (!models.length) throw new Error('fallbackModels 至少一个模型');
+      this.config.fallbackModels = models;
+      applied.fallbackModels = models;
+      fbTouched = true;
+    }
+    if (patch.fallbackKey !== undefined && String(patch.fallbackKey).trim() !== '') {
+      this.config.fallbackKey = String(patch.fallbackKey).trim();
+      applied.fallbackKey = '(已更新，不回显)';
+      fbTouched = true;
+    }
+    if (patch.fallbackTimeout !== undefined) {
+      this.config.fallbackTimeout = Number(patch.fallbackTimeout) || 20000;
+      applied.fallbackTimeout = this.config.fallbackTimeout;
+      fbTouched = true;
+    }
+    if (fbTouched) this.rebuildFallback();
+    if (Object.keys(persisted).length) {
+      try {
+        const file = runtimeConfigFile(this.config);
+        let cur = {};
+        if (existsSync(file)) { try { cur = JSON.parse(readFileSync(file, 'utf8')); } catch {} }
+        Object.assign(cur, persisted);
+        const { mkdir, writeFile } = await import('node:fs/promises');
+        await mkdir(path.dirname(file), { recursive: true });
+        await writeFile(file, JSON.stringify(cur, null, 2), 'utf8');
+      } catch (e) {
+        this.log.warn('保存运行期配置失败:', e.message);
+      }
+    }
+    return applied;
+  }
+
+  /** 配置变更后重建备用通道 */
+  rebuildFallback() {
+    this.fallback = this._buildFallback();
+  }
+
+  /** 运行期热更新千问国内版凭证（重新 npm run qianwen:login 后可热加载） */
+  reloadQianwenSession(saved = {}) {
+    const next = {
+      cookie: String(saved.cookie || '').trim(),
+      xsrfToken: String(saved.xsrfToken || '').trim(),
+      userId: String(saved.userId || '').trim(),
+      deviceId: String(saved.deviceId || '').trim(),
+    };
+    if (!next.cookie || !next.userId || !next.deviceId) return false;
+    this.config.qianwenCookie = next.cookie;
+    if (next.xsrfToken) this.config.qianwenXsrfToken = next.xsrfToken;
+    this.config.qianwenUserId = next.userId;
+    this.config.qianwenDeviceId = next.deviceId;
+    const seen = new Set();
+    const visit = (client) => {
+      if (!client || seen.has(client)) return;
+      seen.add(client);
+      if (typeof client.setAuth === 'function') client.setAuth(next);
+      if (Array.isArray(client.providers)) client.providers.forEach(visit);
+    };
+    visit(this.qianwenClient);
+    visit(this.fallback);
+    return true;
+  }
+
+  /** 运行期热更新元宝凭证（重新 npm run yuanbao:login 后可热加载） */
+  reloadYuanbaoSession(saved = {}) {
+    const cookie = String(saved.cookie || '').trim();
+    const headers = saved.headers && typeof saved.headers === 'object' ? saved.headers : {};
+    if (!cookie || !Object.keys(headers).length) return false;
+    this.config.yuanbaoCookie = cookie;
+    this.config.yuanbaoHeaders = headers;
+    if (saved.agentId) this.config.yuanbaoAgentId = String(saved.agentId);
+    if (saved.projectId) this.config.yuanbaoProjectId = String(saved.projectId);
+    this.yuanbaoReady = true;
+    const seen = new Set();
+    const visit = (client) => {
+      if (!client || seen.has(client)) return;
+      seen.add(client);
+      if (typeof client.setAuth === 'function') client.setAuth({ cookie, headers });
+      if (Array.isArray(client.providers)) client.providers.forEach(visit);
+    };
+    visit(this.yuanbaoClient);
+    visit(this.fallback);
+    return true;
+  }
+
+  /**
+   * 组装备用通道：支持 OpenAI 兼容服务商、千问国内版（qianwen-web）与元宝（yuanbao-web）。
+   * 顺序优先级：XCAI_FALLBACK_PROVIDER（逗号分隔）> 自动（配了 OpenAI 就 OpenAI，再加千问/元宝）。
+   * 缺凭证的 provider 会被跳过；一个都没有返回 null。
+   */
+  _buildFallback() {
+    const c = this.config;
+    const hasOpenAI = Boolean(c.fallbackKey && c.fallbackBase);
+    const hasQianwen = Boolean(c.qianwenCookie && c.qianwenUserId && c.qianwenDeviceId);
+    const hasYuanbao = Boolean(c.yuanbaoCookie && Object.keys(c.yuanbaoHeaders || {}).length);
+    const wanted = String(c.fallbackProvider || '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
+    const mainProv = normalizeMainProvider(c.mainProvider);
+    const order = wanted.length ? wanted : [
+      hasOpenAI && 'openai',
+      hasQianwen && mainProv !== 'qianwen-web' && 'qianwen-web',
+      hasYuanbao && mainProv !== 'yuanbao-web' && 'yuanbao-web',
+    ].filter(Boolean);
+
+    const providers = [];
+    for (const name of order) {
+      if ((name === 'openai' || name === 'compat') && hasOpenAI) {
+        providers.push(new OpenAICompatClient({
+          apiKey: c.fallbackKey,
+          base: c.fallbackBase,
+          models: c.fallbackModels,
+          timeout: Number(c.fallbackTimeout) || 20000,
+          fetchImpl: c.fetchImpl,
+          log: (...a) => this.log.warn('[降级]', ...a),
+        }));
+      } else if ((name === 'qianwen-web' || name === 'qianwen') && hasQianwen && mainProv !== 'qianwen-web') {
+        providers.push(new QianwenWebClient({
+          cookie: c.qianwenCookie || '',
+          xsrfToken: c.qianwenXsrfToken || '',
+          userId: c.qianwenUserId || '',
+          deviceId: c.qianwenDeviceId || '',
+          groupId: c.qianwenGroupId || '',
+          base: c.qianwenBase || 'https://chat2.qianwen.com',
+          model: c.qianwenModel || 'tongyi-qwen38-flash-model',
+          timeout: Number(c.qianwenTimeout) || 60000,
+          fetchImpl: c.fetchImpl,
+          log: (...a) => this.log.warn('[千问国内版]', ...a),
+        }));
+      } else if ((name === 'yuanbao-web' || name === 'yuanbao') && hasYuanbao && mainProv !== 'yuanbao-web') {
+        providers.push(new YuanbaoWebClient({
+          cookie: c.yuanbaoCookie || '',
+          headers: c.yuanbaoHeaders || {},
+          agentId: c.yuanbaoAgentId || '',
+          projectId: c.yuanbaoProjectId || '',
+          chatModelId: c.yuanbaoChatModelId || '',
+          base: c.yuanbaoBase || '',
+          timeout: Number(c.yuanbaoTimeout) || 90000,
+          fetchImpl: c.fetchImpl,
+          log: (...a) => this.log.warn('[元宝]', ...a),
+        }));
+      }
+    }
+    if (!providers.length) return null;
+    return providers.length === 1 ? providers[0] : new FallbackChain(providers);
+  }
+
+  /** 角色变了（role_updated 事件）→ 刷新并记日志 */
+  async onRoleUpdated(conversationId) {
+    const before = this._roles.get(String(conversationId)) || 'unknown';
+    const after = await this.refreshSessionRole(conversationId, { force: true });
+    if (before !== after) this.log.info(`群 ${conversationId} 机器人角色 ${before} → ${after}`);
+    else this.log.info(`群 ${conversationId} 角色未变（${after}）`);
+  }
+
+  /**
+   * 清空某群的 GLM 记忆（控制台/重置用）：丢弃后端会话、重新新建；
+   * 未处理的 pending 保留，角色缓存保留。
+   */
+  async resetSessionMemory(conversationId) {
+    const cid = String(conversationId);
+    const old = this.sessions.get(cid);
+    const pending = old?.pending ? [...old.pending] : [];
+    const paused = old?.paused || false;
+    if (this.state.sessions) delete this.state.sessions[cid];
+    this.sessions.delete(cid);
+    await this.saveState();
+    const fresh = this.getSession(cid);
+    fresh.pending = pending;
+    fresh.paused = paused;
+    fresh.greeted = true; // 重置记忆不等于重新入群打招呼
+    try { await fresh._ensureInitialized(); } catch {}
+    this.log.info(`已清空群 ${cid} 的会话记忆（下一条消息会新开会话）`);
+    return fresh;
+  }
+
+  /** 每个群一个独立 Session；重启后按「平台|模型」各自的会话槽续接（来回切换不丢会话） */
+  getSession(conversationId) {
+    const cid = String(conversationId);
+    const eff = this.resolveGroupConfig(cid);
+    const provider = eff.provider;
+    const platformKey = `${provider}|${eff.model}`;
+    const existing = this.sessions.get(cid);
+    if (existing) {
+      const eb = existing.backend || {};
+      const existModel = (eb.provider === 'qianwen-web' || eb.provider === 'yuanbao-web')
+        ? (eb.model || '') : (eb.config?.model || '');
+      const existKey = `${eb.provider || 'chatglm'}|${existModel}`;
+      if (existKey === platformKey) {
+        this.log.debug(`复用已加载的群会话 ${cid}`);
+        return existing;
+      }
+      if (existing.processing) {
+        this.log.debug(`群 ${cid} 正在处理中，设置变更（${existKey} → ${platformKey}）等本轮结束再生效`);
+        return existing;
+      }
+      this.sessions.delete(cid);
+      this.log.info(`群 ${cid} 模型设置变更（${existKey} → ${platformKey}），下条消息切换会话`);
+    }
+    const saved = this.state?.sessions?.[cid] || {};
+    const savedProvider = saved.aiProvider || '';
+    const lastModel = saved.aiModel
+      || (savedProvider === 'qianwen-web' ? 'tongyi-qwen38-flash-model'
+        : savedProvider === 'yuanbao-web' ? (this.config.yuanbaoChatModelId || 'deep_seek')
+          : (savedProvider === 'chatglm' ? (this.config.model || 'glm-5.4') : ''));
+    const lastKey = savedProvider ? `${savedProvider}|${lastModel}` : '';
+    const samePlatform = lastKey === platformKey;
+    const ps = (saved.platformSessions && typeof saved.platformSessions === 'object') ? saved.platformSessions : {};
+    const slot = ps[platformKey] || null;
+    // 旧版 state 没有 platformSessions/aiModel：qianwen 老记录默认就是 3.8，GLM 老记录无模型信息
+    const legacyOk = !saved.aiModel && (
+      (provider === 'qianwen-web' && saved.aiProvider === 'qianwen-web' && eff.model === 'tongyi-qwen38-flash-model')
+      || (provider === 'chatglm' && saved.aiProvider === 'chatglm')
+      || (!saved.aiProvider && provider === 'chatglm')
+    );
+    let resumeId = '';
+    let resumeQianwenSessionId = '';
+    let resumeQianwenParentReqId = '';
+    let resumeYuanbaoConversationId = '';
+    if (provider === 'chatglm') {
+      resumeId = slot?.conversationId || ((samePlatform || legacyOk) ? (saved.glmConversationId || '') : '');
+    } else if (provider === 'yuanbao-web') {
+      resumeYuanbaoConversationId = slot?.conversationId || ((samePlatform || legacyOk) ? (saved.yuanbaoConversationId || '') : '');
+    } else {
+      resumeQianwenSessionId = slot?.sessionId || ((samePlatform || legacyOk) ? (saved.qianwenSessionId || '') : '');
+      resumeQianwenParentReqId = slot?.parentReqId || ((samePlatform || legacyOk) ? (saved.qianwenParentReqId || '') : '');
+      if (!resumeQianwenSessionId) resumeQianwenParentReqId = '';
+    }
+    const hasResume = Boolean(resumeId || resumeQianwenSessionId || resumeYuanbaoConversationId);
+    const platformChanged = Boolean(lastKey && lastKey !== platformKey);
+    const rejoinHistory = Boolean(hasResume && platformChanged);
+    const promptChanged = Boolean(hasResume && saved.promptHash && saved.promptHash !== this.promptHash);
+    const providerLabel = provider === 'qianwen-web' ? '千问' : provider === 'yuanbao-web' ? '元宝' : 'GLM';
+    const modelLabel = provider === 'yuanbao-web' ? 'DeepSeek思考' : provider === 'qianwen-web' ? qianwenModelLabel(eff.model) : eff.model;
+    const fromLabel = lastKey
+      ? (lastKey.startsWith('qianwen-web|') ? `千问 ${qianwenModelLabel(lastModel)}`
+        : lastKey.startsWith('yuanbao-web|') ? '元宝 DeepSeek思考' : `GLM ${lastModel}`)
+      : '';
+    this.log.info(
+      `群 ${cid} ⇄ ${providerLabel} ${hasResume ? shortId(resumeId || resumeQianwenSessionId || resumeYuanbaoConversationId) : '（新建）'}`
+      + ` · 模型 ${modelLabel} · 思考 ${eff.thinking}`
+      + (platformChanged ? ` · 切换（${fromLabel} → ${providerLabel} ${modelLabel}）` : '')
+      + (rejoinHistory ? '，续接对应会话并补记最近群聊' : promptChanged ? ' · 提示词已更新，下轮补发设定' : '')
+      + (!hasResume && !platformChanged ? ' · 首轮会注入完整设定' : ''),
+    );
+    // 传副本：避免后端降级时改到全局配置
+    const backend = createBackend(
+      {
+        ...this.config,
+        mainProvider: provider,
+        thinking: eff.thinking,
+        model: provider === 'chatglm' ? eff.model : (this.config.model || 'glm-5.4'),
+        qianwenModel: provider === 'qianwen-web' ? eff.model : (this.config.qianwenModel || 'tongyi-qwen38-flash-model'),
+        resumeConversationId: resumeId,
+        resumeQianwenSessionId,
+        resumeQianwenParentReqId,
+        resumeYuanbaoConversationId,
+        rejoinHistory,
+        promptChanged,
+        qianwenClient: this.qianwenClient,
+        yuanbaoClient: this.yuanbaoClient,
+      },
+      (...a) => this.log.info(`群 ${cid}`, ...a),
+    );
+    if (this.client) backend.setClient(this.client);
+    backend.setRole?.(this._roles.get(cid) || 'unknown');
+    const s = new Session(cid, backend, this);
+    this.sessions.set(cid, s);
+    return s;
   }
 
   /** 缓存：conversationId -> 是否群聊（title 非空）。个人会话不建 GLM 会话 */
@@ -321,6 +875,20 @@ export class XCAIBot {
     if (!conversationId) {
       this.log.warn(`事件 ${eventType} 没有会话 id，已跳过（payload: ${preview(JSON.stringify(event), 240)}）`);
       return;
+    }
+
+    // 防重复投递：WS 双连接或服务端重推会让同一 message.created 到达两次
+    // （真实事故：同一条真人消息被计成 2 条提交给模型，回复里还把同句话复述两遍）
+    if (eventType === 'message.created' && event.id != null) {
+      const key = `${conversationId}:${event.id}`;
+      const now = Date.now();
+      if (!this._recentEventIds) this._recentEventIds = new Map();
+      for (const [k, ts] of this._recentEventIds) if (now - ts > 60000) this._recentEventIds.delete(k);
+      if (this._recentEventIds.has(key)) {
+        this.log.warn(`事件 message.created #${event.id} 60 秒内重复投递，已忽略`);
+        return;
+      }
+      this._recentEventIds.set(key, now);
     }
 
     this.log.group(`事件 ${eventType} · 会话 ${conversationId}`);
@@ -366,6 +934,13 @@ export class XCAIBot {
       return;
     }
 
+    // 控制台里关闭了本群模型：所有 AI 响应（含入群招呼/进群/按钮/系统事件）直接跳过
+    if (this.getGroupSettings(conversationId).enabled === false) {
+      this.log.debug(`群 ${conversationId} 已禁用模型，跳过事件 ${eventType}`);
+      this.log.groupEnd();
+      return;
+    }
+
     // 群聊：安装/被邀请入群事件 → 主动打招呼；消息事件 → 交给 GLM
     if (INSTALL_EVENTS.has(eventType)) {
       await this._greetGroup(conversationId, event.conversation?.title || event.title || event.group_name || '');
@@ -395,10 +970,35 @@ export class XCAIBot {
       this.log.groupEnd();
       return;
     }
-    // 表情回应/角色变动/禁言变动：记日志即可——每次点赞都喂模型会烧请求还容易话痨
-    if (eventType === 'message.reaction.updated' || eventType === 'group.member.role_updated'
+    // 角色变动：刷新机器人自身角色（影响管理员工具门禁与每轮状态提示），不喂模型
+    if (eventType === 'group.member.role_updated') {
+      this.log.info(`群事件 ${eventType} · ${preview(JSON.stringify(event), 140)}`);
+      try { await this.onRoleUpdated(conversationId); } catch {}
+      this.log.groupEnd();
+      return;
+    }
+    // 表情回应/禁言变动/退群：记日志即可——每次点赞都喂模型会烧请求还容易话痨
+    if (eventType === 'message.reaction.updated'
       || eventType === 'group.member.mute_updated' || eventType === 'group.member.left') {
       this.log.info(`群事件 ${eventType} · ${preview(JSON.stringify(event), 140)}`);
+      this.log.groupEnd();
+      return;
+    }
+
+    // 戳一戳 / 拍一拍等：不是群友发言，不能拼成"某某：某某戳了戳你"（会被模型当成对方说的话）
+    const sysEvent = detectSystemEvent(eventType, event, this.config.name, this.driver?.botUserId);
+    if (sysEvent) {
+      const session = this.getSession(conversationId);
+      await session.enqueue({
+        id: `sys-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        conversation_id: conversationId,
+        sender_display_name: '系统',
+        content: sysEvent.content,
+        metadata: {},
+        _systemEvent: true,
+        _interaction: true,
+      });
+      this.log.info(`系统事件 ${sysEvent.kind}：${preview(sysEvent.content, 100)}`);
       this.log.groupEnd();
       return;
     }
@@ -520,6 +1120,89 @@ export class XCAIBot {
       const text = await readFile(this.config.stateFile, 'utf8');
       this.state = JSON.parse(text);
     } catch { /* 首次运行无状态文件 */ }
+    if (!this.state || typeof this.state !== 'object') this.state = {};
+    if (!this.state.sessions || typeof this.state.sessions !== 'object') this.state.sessions = {};
+    if (!this.state.groupSettings || typeof this.state.groupSettings !== 'object') this.state.groupSettings = {};
+  }
+
+  // ------------------------------------------------------------------ 每群模型设置
+  /** 某群的控制台设置：{enabled, provider(auto|qianwen-web|yuanbao-web|chatglm), model, thinking} */
+  getGroupSettings(cid) {
+    const raw = this.state?.groupSettings?.[String(cid)] || {};
+    const p = String(raw.provider || '').trim().toLowerCase();
+    const provider = (p === 'qianwen-web' || p === 'qianwen' || p === 'qwen-web') ? 'qianwen-web'
+      : (p === 'yuanbao-web' || p === 'yuanbao' || p === 'yb') ? 'yuanbao-web'
+        : (p === 'chatglm' || p === 'glm') ? 'chatglm' : 'auto';
+    return {
+      enabled: raw.enabled !== false,
+      provider,
+      model: String(raw.model || '').trim().slice(0, 60),
+      thinking: normalizeThinkingLevel(raw.thinking) || '',
+      updatedAt: raw.updatedAt || '',
+    };
+  }
+
+  /** 解析某群实际生效的提供方/模型/思考档位（未单独设置就跟随全局） */
+  resolveGroupConfig(cid) {
+    const gs = this.getGroupSettings(cid);
+    let provider = gs.provider === 'auto' ? this.mainProvider : gs.provider;
+    if (provider === 'qianwen-web' && !this.qianwenReady) provider = 'chatglm';
+    if (provider === 'yuanbao-web' && !this.yuanbaoReady) provider = 'chatglm';
+    const model = provider === 'qianwen-web'
+      ? (gs.model || this.config.qianwenModel || 'tongyi-qwen38-flash-model')
+      : provider === 'yuanbao-web'
+        ? (gs.model || this.config.yuanbaoChatModelId || 'deep_seek')
+        : (gs.model || this.config.model || 'glm-5.4');
+    const savedThinking = normalizeThinkingLevel(this.state?.sessions?.[String(cid)]?.thinking) || '';
+    const thinking = gs.thinking || savedThinking || normalizeThinkingLevel(this.config.thinking) || 'fast';
+    return { ...gs, provider, model, thinking };
+  }
+
+  /** 控制台保存某群设置：即时落盘 + 应用到运行中的会话（换模型/提供方下一条消息新建会话） */
+  async setGroupSettings(cid, patch = {}) {
+    const id = String(cid);
+    const cur = this.getGroupSettings(id);
+    const next = { ...cur };
+    if (patch.enabled !== undefined) {
+      next.enabled = !(patch.enabled === false || /^(false|0|no|off)$/i.test(String(patch.enabled).trim()));
+    }
+    if (patch.provider !== undefined) {
+      const p = String(patch.provider || 'auto').trim().toLowerCase();
+      if (p === 'auto' || p === 'inherit' || p === '') next.provider = 'auto';
+      else if (p === 'qianwen-web' || p === 'qianwen' || p === 'qwen-web' || p === 'tongyi') next.provider = 'qianwen-web';
+      else if (p === 'yuanbao-web' || p === 'yuanbao' || p === 'yb') next.provider = 'yuanbao-web';
+      else if (p === 'chatglm' || p === 'glm') next.provider = 'chatglm';
+      else throw new Error('provider 只能是 auto / qianwen-web / yuanbao-web / chatglm');
+    }
+    if (patch.model !== undefined) {
+      const m = String(patch.model || '').trim();
+      if (m.length > 60 || (m && !/^[A-Za-z0-9._-]+$/.test(m))) throw new Error('model 不合法');
+      next.model = m;
+    }
+    if (patch.thinking !== undefined) {
+      if (patch.thinking === '' || patch.thinking === null || patch.thinking === 'default') next.thinking = '';
+      else {
+        const lv = normalizeThinkingLevel(patch.thinking);
+        if (!lv) throw new Error('thinking 只能是 fast / deep / max');
+        next.thinking = lv;
+      }
+    }
+    next.updatedAt = new Date().toISOString();
+    this.state.groupSettings = { ...(this.state.groupSettings || {}), [id]: next };
+    const eff = this.resolveGroupConfig(id);
+    const live = this.sessions.get(id);
+    if (live) {
+      if (eff.thinking && live.backend?.thinking !== eff.thinking) live.backend?.setThinking?.(eff.thinking);
+      const liveProv = live.backend?.provider || 'chatglm';
+      const liveModel = (liveProv === 'qianwen-web' || liveProv === 'yuanbao-web')
+        ? (live.backend?.model || '') : (live.backend?.config?.model || '');
+      if ((liveProv !== eff.provider || liveModel !== eff.model) && !live.processing) {
+        this.sessions.delete(id);
+        this.log.info(`群 ${id} 模型设置变更（${liveProv}|${liveModel} → ${eff.provider}|${eff.model}），下条消息将新建对应会话`);
+      }
+    }
+    await this.saveState();
+    return { ok: true, settings: this.getGroupSettings(id), effective: eff };
   }
 
   async saveState() {
@@ -531,21 +1214,55 @@ export class XCAIBot {
       // 会把其它群已保存的 glmConversationId 全冲掉（重启就变成新会话）。
       const sessions = { ...(this.state.sessions || {}) };
       for (const [id, s] of this.sessions) {
+        const prev = sessions[id] || {};
+        const b = s.backend || {};
+        const isQianwen = b.provider === 'qianwen-web';
+        const isYuanbao = b.provider === 'yuanbao-web';
+        const modelNow = isQianwen
+          ? (b.model || this.config.qianwenModel || 'tongyi-qwen38-flash-model')
+          : isYuanbao
+            ? (b.model || this.config.yuanbaoChatModelId || 'deep_seek')
+            : (b.config?.model || this.config.model || 'glm-5.4');
+        const platformKey = `${b.provider || 'chatglm'}|${modelNow}`;
+        const now = new Date().toISOString();
+        const prevPlatformSessions = (prev.platformSessions && typeof prev.platformSessions === 'object')
+          ? prev.platformSessions : {};
+        const platformSlot = isQianwen
+          ? { sessionId: b.conversationId || '', parentReqId: b.parentId || '', updatedAt: now }
+          : { conversationId: b.conversationId || '', updatedAt: now };
+        // 同一平台/模型没成功建会话时保留旧槽位，别用空 id 覆盖
+        const hasLiveId = Boolean(b.conversationId);
+        const platformSessions = { ...prevPlatformSessions };
+        if (hasLiveId || !prevPlatformSessions[platformKey]) platformSessions[platformKey] = platformSlot;
         sessions[id] = {
-          ...(sessions[id] || {}),
+          ...prev,
           messageCount: s.messageCount,
           createdAt: s.createdAt,
           promptHash: this.promptHash,
-          // 关键：记住 GLM 会话 id，重启后继续用同一个会话
-          glmConversationId: s.backend?.conversationId || '',
+          // 当前这个群由哪个模型提供方/哪个模型服务（chatglm / qianwen-web / yuanbao-web）；切回来时据此判断是否续接
+          aiProvider: b.provider || 'chatglm',
+          aiModel: modelNow,
+          // 各家的会话 id 分开存：切换模型不会把另一家的会话记录冲掉
+          glmConversationId: (isQianwen || isYuanbao) ? (prev.glmConversationId || '') : (b.conversationId || ''),
+          qianwenSessionId: isQianwen ? (b.conversationId || '') : (prev.qianwenSessionId || ''),
+          qianwenParentReqId: isQianwen ? (b.parentId || '') : (prev.qianwenParentReqId || ''),
+          yuanbaoConversationId: isYuanbao ? (b.conversationId || '') : (prev.yuanbaoConversationId || ''),
+          // 每个平台/模型组合各自记住会话，来回切换时能续接对应平台的那一份
+          platformSessions,
           // 每个群自己的思考强度（模型可通过 :[>thinking 调整）
-          thinking: s.backend?.thinking || '',
+          thinking: b.thinking || '',
+          updatedAt: now,
         };
+        // 清掉旧版遗留字段，避免同步来同步去
+        delete sessions[id].qwenChatId;
+        delete sessions[id].qwenParentId;
       }
       const state = {
         lastIds: this.state.lastIds || {},
         // 私聊宣传已发记录：重启后不再重发
         welcomed: this.state.welcomed || {},
+        // 控制台里每群单独设置（启用/模型/思考），重置会话记忆不丢
+        groupSettings: this.state.groupSettings || {},
         promptHash: this.promptHash,
         sessions,
         updatedAt: new Date().toISOString(),
@@ -553,10 +1270,64 @@ export class XCAIBot {
       // 目录可能还不存在（首次运行 / 新容器），必须先建
       await mkdir(dirname(this.config.stateFile), { recursive: true });
       await writeFile(this.config.stateFile, JSON.stringify(state, null, 2), 'utf8');
+      this._stateDirty = true;
     } catch (e) {
       this.log.warn('保存状态失败:', e.message);
     }
   }
+}
+
+/**
+ * 控制台「保存配置」的落盘位置：运行期覆盖，只允许白名单里的非敏感键。
+ * 启动时在 loadConfig 之后叠加（CLI 显式传参的 overrides 仍应优先 —— 这里只覆盖没在 env 显式设置的？）。
+ * 简化：runtime 覆盖 config 默认值，但不覆盖 .env 里显式写死的项目（以配置来源区分太绕，统一按"控制台最后改的生效"。
+ */
+export const RUNTIME_CONFIG_KEYS = [
+  'echoLimit', 'echoWindowMs', 'batchMs', 'multiMsgDelayMs',
+  'rateLimitCooldownMs', 'rateLimitMaxCooldownMs', 'guardCooldownMs',
+  'isNetworking', 'thinking', 'model',
+];
+
+export function runtimeConfigFile(config) {
+  return path.join(path.dirname(config.stateFile || ''), 'runtime.json');
+}
+
+export function loadRuntimeOverrides(config) {
+  if (process.env.XCAI_IGNORE_RUNTIME === '1') return null;
+  try {
+    const file = runtimeConfigFile(config);
+    if (!existsSync(file)) return null;
+    const raw = JSON.parse(readFileSync(file, 'utf8'));
+    const out = {};
+    for (const k of RUNTIME_CONFIG_KEYS) {
+      if (raw[k] !== undefined) out[k] = raw[k];
+    }
+    return Object.keys(out).length ? out : null;
+  } catch { return null; }
+}
+
+/** 系统事件识别（戳一戳/拍一拍等）：返回 {kind, content} 或 null */
+export function detectSystemEvent(eventType, event = {}, botName = 'XCAI', botUserId = null) {
+  const type = String(eventType || '');
+  const msgType = String(event.type || '').toLowerCase();
+  const meta = event.metadata || {};
+  const content = String(event.content || '').trim();
+  const isPoke = /poke|nudge/i.test(type) || /poke|nudge/i.test(msgType)
+    || /戳了戳|拍了拍|poked/i.test(content)
+    || /^(poke|nudge)$/i.test(String(meta.event || meta.subtype || meta.type || ''));
+  if (!isPoke) return null;
+  const actor = String(event.sender_display_name || event.sender?.nickname || event.user_name || `用户${event.user_id ?? event.sender_id ?? '?'}`);
+  // 判断是否针对机器人：内容提到机器人名字 / target 是机器人 userId / 没有明确对象
+  const targetId = event.target_id ?? event.target_user_id ?? meta.target_id ?? event.target?.id ?? null;
+  const mentionsMe = (botName && content.includes(botName))
+    || (botUserId != null && targetId != null && Number(targetId) === Number(botUserId));
+  const explicitOther = !mentionsMe && targetId != null && botUserId != null && Number(targetId) !== Number(botUserId);
+  const action = /拍了拍/.test(content) ? '拍了拍' : '戳了戳';
+  const detail = mentionsMe ? `${actor} ${action}你。` : explicitOther ? `${actor} ${action}了别的群友（不是针对你，通常不用理会）。` : `${actor} ${action}你。`;
+  return {
+    kind: 'poke',
+    content: `<系统事件>${detail}这是系统互动提醒，不是群友发的聊天消息。按你的性格自然回应（回戳/表情/调侃都行），不想理就输出【SILENCE】；别提"系统事件"。</系统事件>`,
+  };
 }
 
 /**
@@ -572,6 +1343,10 @@ export class Session {
     this.log = bot.log?.child ? bot.log.child(`群${conversationId}`) : bot.log;
     this.pending = [];      // 待处理消息（Scratch: 数据 + 有新消息）
     this.processing = false;
+    // 控制台接管：暂停自动回复（消息照常进 pending，界面可见；手动恢复后一起补处理）
+    this.paused = false;
+    // 最近发出的消息 id（供 :[>recall 撤回「刚发的那条」用）
+    this.lastSentIds = [];
     this.messageCount = 0;
     this.createdAt = new Date().toISOString();
     this.initialized = false;
@@ -587,6 +1362,10 @@ export class Session {
     this._rateLimitedUntil = 0;
     this._retryTimer = null;
     this._noticeAt = 0;
+    // 限流退避（每个会话独立，互不阻塞）：_rlCount=连续限流次数，
+    // _outageNotified=本次断流周期是否已提示过群里（一次断流只提示一次，不刷屏）
+    this._rlCount = 0;
+    this._outageNotified = false;
     this._offlineNotices = [];
     this._downtimeCount = 0;
     // 消息合并窗口（见 enqueue）：同一波消息攒齐后再统一交给模型
@@ -648,6 +1427,13 @@ export class Session {
       ...(this.bot.state.sessions[this.id] || {}),
       thinking: level,
     };
+    // 同时写进每群设置（控制台设置/重置会话记忆都不丢）
+    this.bot.state.groupSettings = this.bot.state.groupSettings || {};
+    this.bot.state.groupSettings[this.id] = {
+      ...(this.bot.state.groupSettings[this.id] || {}),
+      thinking: level,
+      updatedAt: new Date().toISOString(),
+    };
     this.log.info(`思考强度 ${before} → ${level}（仅本群；推理过程不会发到群里）`);
     try { await this.bot.saveState(); } catch {}
     return { ok: true, before, level };
@@ -661,6 +1447,11 @@ export class Session {
     }
     this.pending.push(event);
     this.bot.state.lastIds[this.id] = event.id;
+    // 控制台「接管/暂停」中：只收不处理，恢复后统一补
+    if (this.paused) {
+      this.log.debug(`会话已暂停（控制台接管），新消息挂起（pending=${this.pending.length}）`);
+      return;
+    }
 
     // 「一句话 + 一张图」在 Kuke 是两条独立事件（文字一条、type=image 一条），
     // 而且几乎同时到。如果第一条就立刻开跑，图片那条只能落在下一轮，
@@ -695,7 +1486,7 @@ export class Session {
    *  - 链路总时长上限 echoWindowMs（默认 90s），防止无限刷
    *  - 重复内容检测（见 processPending），模型复读自己就立刻停
    */
-  async _send(rawText) {
+  async _send(rawText, { echo = true } = {}) {
     // 出站统一清洗：去掉【turn0search6】这类引用角标和"查了，"这种机械开头。
     // 清洗后的文本才是群友看到的，也应该作为回声回灌（让模型对齐真实观感）。
     const cleaned = cleanOutgoingText(rawText);
@@ -743,14 +1534,45 @@ export class Session {
         if (/\b(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?\b/.test(finalText) && !mentions[i].includes('<now')) {
           this.log.warn(`疑似编造时间（该用 <now/>）：${preview(finalText, 80)}`);
         }
-        try {
-          // eslint-disable-next-line no-await-in-loop
-          await this.bot.driver.sendMessage(this.id, this._decorate(finalText));
-          sentTexts.push(finalText);
-          sentCount += 1;
-        } catch (e) {
-          // 一条发失败不能把整串气泡都带走（真机上就因为一次 fetch failed 丢了后面所有消息）
-          this.log.warn(`第 ${sentCount + 1} 条发送失败，跳过继续：${String(e.message).slice(0, 100)}`);
+        // 模型输出里的 Markdown 图片 ![](url) 不能原样发群（客户端不解析）：
+        // 按顺序拆成「文字段 / 图片段」，图片走 下载→上传→正规图片消息（或表情包）。
+        const segments = parseMarkdownImageSegments(finalText);
+        for (const seg of segments) {
+          if (seg.type === 'text') {
+            const piece = seg.text.trim();
+            if (!piece) continue;
+            try {
+              // eslint-disable-next-line no-await-in-loop
+              const res = await this.bot.driver.sendMessage(this.id, this._decorate(piece));
+              this._rememberSent(res);
+              sentTexts.push(piece);
+              sentCount += 1;
+            } catch (e) {
+              this.log.warn(`第 ${sentCount + 1} 条发送失败，跳过继续：${String(e.message).slice(0, 100)}`);
+            }
+            continue;
+          }
+          // 图片段
+          try {
+            if (typeof this.bot.driver.sendImageFromUrl !== 'function') throw new Error('当前驱动不支持发图');
+            // eslint-disable-next-line no-await-in-loop
+            const res = await this.bot.driver.sendImageFromUrl(this.id, seg.url);
+            this._rememberSent(res);
+            sentTexts.push(seg.alt ? `[图片:${seg.alt}]` : '[图片]');
+            sentCount += 1;
+          } catch (e) {
+            this.log.warn(`Markdown 图片发送失败（${shorten(seg.url, 50)}）: ${e.message}`);
+            const fallback = '（图片没发出来，链接可能失效了）';
+            try {
+              // eslint-disable-next-line no-await-in-loop
+              const res = await this.bot.driver.sendMessage(this.id, fallback);
+              this._rememberSent(res);
+              sentTexts.push(fallback);
+              sentCount += 1;
+            } catch (e2) {
+              this.log.warn(`图片失败提示也发不出去: ${e2.message}`);
+            }
+          }
         }
       }
     }
@@ -771,21 +1593,32 @@ export class Session {
       return spoken;
     }
 
+    // 工具循环的中间正文（lead）不排回声：echo=false 直接返回。
+    // 以前每段 lead 都排了一条回声，一轮工具循环能攒出 5 条回声一起补发（真机日志：
+    // "提交 5 条（真人 0 / 回声 5）"）。现在只有最终回复才排回声，且每次回声算 1 条链。
+    if (!echo) return spoken;
+
     const limit = Number(this.bot.config.echoLimit) || 6;
     const windowMs = Number(this.bot.config.echoWindowMs) || 0; // 0 = 不限
-
+    const recentKey = normalizeForCompare(spoken);
+    if (this.chain.recent.includes(recentKey)) {
+      this.log.info('与上一条重复，停止续发');
+      this.chain.count = 0;
+      return spoken;
+    }
     if (this.chain.count === 0) this.chain.startedAt = Date.now();
+    // chain.count = 自上次真人消息以来"已连续发出的条数"（只统计 echo 候选的最终回复，
+    // 工具循环里的中间 lead 正文不算）。达到上限就停，不再排下一条回声。
     this.chain.count += 1;
-    this.chain.recent.push(normalizeForCompare(spoken));
+    this.chain.recent.push(recentKey);
     if (this.chain.recent.length > 3) this.chain.recent.shift();
-
     if (this.chain.count >= limit) {
       this.log.info(`连续发言 ${this.chain.count} 条已达上限 ${limit}，停止自主续发`);
-      return;
+      return spoken;
     }
     if (windowMs > 0 && this.chain.startedAt && Date.now() - this.chain.startedAt > windowMs) {
       this.log.info(`自主续发已持续 ${Math.round((Date.now() - this.chain.startedAt) / 1000)}s，超时停止`);
-      return;
+      return spoken;
     }
 
     this.pending.push({
@@ -797,6 +1630,14 @@ export class Session {
       _echo: true,
     });
     return spoken;
+  }
+
+  /** 记下刚发出的消息 id（API 返回 {id} 或 {message:{id}}），供撤回/调试用 */
+  _rememberSent(res) {
+    const id = res?.id ?? res?.message?.id ?? res?.data?.id ?? null;
+    if (id == null) return;
+    this.lastSentIds.push(id);
+    if (this.lastSentIds.length > 10) this.lastSentIds.shift();
   }
 
   /**
@@ -880,9 +1721,11 @@ export class Session {
       const msg = String(e.message || e);
       if (/10061|\b429\b|请求过于频繁/.test(msg)) {
         this.greeted = false;
-        this._rateLimitedUntil = Date.now() + this._cooldownMs();
-        this.log.warn(`入群招呼被限流，${Math.round(this._cooldownMs() / 1000)}s 后重试`);
-        const timer = setTimeout(() => this.greet(groupTitle), this._cooldownMs());
+        this._rlCount += 1;
+        const cool = this._backoffCooldownMs();
+        this._rateLimitedUntil = Date.now() + cool;
+        this.log.warn(`入群招呼被限流（第 ${this._rlCount} 次），${Math.round(cool / 1000)}s 后重试`);
+        const timer = setTimeout(() => this.greet(groupTitle), cool);
         timer.unref?.();
       } else {
         this.log.error('入群打招呼失败:', msg);
@@ -910,14 +1753,42 @@ export class Session {
         const history = await this.bot.driver?.getMessages?.(this.id, this.bot.config.historyLimit);
         if (Array.isArray(history) && history.length) this.backend.setHistoryFromMessages(history);
       } catch {}
+      // 本群机器人角色（管理员工具门禁 + 每轮状态提示）：最多等 3 秒，查不到不拖首条回复
+      try {
+        const pr = this.bot.refreshSessionRole?.(this.id) ?? null;
+        if (pr) await Promise.race([pr, new Promise((r) => { setTimeout(r, 3000).unref?.(); })]);
+      } catch {}
       this.initialized = true;
     })();
     return this._initPromise;
   }
 
-  /** 限流冷却时长（ms） */
+  /** 是否属于"已知不是管理员"：是则直接拦下管理工具，不去打接口 */
+  _adminDenied() {
+    const role = this.bot._roles?.get(String(this.id)) || 'unknown';
+    return role === 'member';
+  }
+
+  /** 限流冷却基础时长（ms） */
   _cooldownMs() {
     return Number(this.bot.config.rateLimitCooldownMs) || 60000;
+  }
+
+  /**
+   * 指数退避冷却：60s → 2m → 4m → 8m → 16m → 封顶 30m（实测 GLM 限流常持续约 1 小时）。
+   * 连续限流次数每个会话独立计数（不阻塞其它会话），主模型成功一次即清零。
+   */
+  _backoffCooldownMs() {
+    const base = this._cooldownMs();
+    const max = Math.max(base, Number(this.bot.config.rateLimitMaxCooldownMs) || 1800000);
+    const n = Math.max(0, this._rlCount - 1);
+    return Math.min(max, Math.round(base * (2 ** Math.min(n, 10))));
+  }
+
+  /** 主模型成功一次：退避与"本次断流已提示"一起清零 */
+  _resetRateLimitState() {
+    this._rlCount = 0;
+    this._outageNotified = false;
   }
 
   /** 冷却结束后自动再来一次；重复调用只会留一个定时器 */
@@ -937,12 +1808,14 @@ export class Session {
    * 并把这句话记下来——恢复后告诉模型"这期间你在群里说过这句"，避免它上下文断裂。
    */
   async _notifyRateLimited() {
-    const now = Date.now();
-    if (this._noticeAt && now - this._noticeAt < this._cooldownMs()) {
-      this.log.debug('限流提示冷却中，本次不重复发');
+    // 一次"限流断流周期"里只提示一次：以前按冷却时长去重，60s 冷却 = 每分钟刷一条，
+    // 1 小时限流能刷 60 条。现在用 _outageNotified 管整个周期，主模型成功才复位。
+    if (this._outageNotified) {
+      this.log.debug('本次限流周期已提示过，不重复刷屏');
       return;
     }
-    this._noticeAt = now;
+    this._outageNotified = true;
+    this._noticeAt = Date.now();
     const lines = loadRateLimitLines();
     const line = lines[Math.floor(Math.random() * lines.length)] || lines[0];
     // 加个前缀标识，群里一眼能认出这是"机器人缓一下"的插播，不是正常回复
@@ -958,7 +1831,7 @@ export class Session {
 
   /** 主循环的一次迭代 */
   async processPending() {
-    if (this.processing || this.pending.length === 0) return;
+    if (this.paused || this.processing || this.pending.length === 0) return;
     // 限流冷却期内先不打接口：消息留在 pending，冷却结束由 _scheduleRetry 统一补
     if (this._rateLimitedUntil > Date.now()) {
       this._scheduleRetry();
@@ -971,10 +1844,10 @@ export class Session {
 
       // 1) 攒消息：Scratch 的 repeat(有新消息) 把数据数组拼成 "用户名：内容\n\n"
       batch = this.pending.splice(0);
-      // 这一批里有没有真人消息？只有回声（自己刚说的话）时，空回复=说完了，不能兜底凑话
-      const hasRealMessage = batch.some((m) => !m._echo);
-      // 记下"这一轮在跟谁、回哪条"：模型写 <quote/> / <at/> 时自动补 id
-      const lastReal = [...batch].reverse().find((m) => !m._echo);
+      // 这一批里有没有真人消息？只有回声/系统事件时，空回复=说完了，不能兜底凑话
+      const hasRealMessage = batch.some((m) => !m._echo && !m._systemEvent);
+      // 记下"这一轮在跟谁、回哪条"：模型写 <quote/> / <at/> 时自动补 id（系统事件不算发言人）
+      const lastReal = [...batch].reverse().find((m) => !m._echo && !m._systemEvent);
       if (lastReal) {
         this.replyTo = {
           messageId: lastReal.id,
@@ -984,8 +1857,15 @@ export class Session {
       }
       let question = '';
       for (const msg of batch) {
+        // 系统事件本身就是 <系统事件>…</系统事件> 包好的，不能再拼成"用户名：内容"
+        if (msg._systemEvent) {
+          const body = String(msg.content || '').trim();
+          question += `${body.startsWith('<系统事件>') ? body : `<系统事件>${body}</系统事件>`}\n\n`;
+          continue;
+        }
         const name = msg.sender_display_name || msg.sender?.nickname || '?';
-        question += `${name}：${humanizeMessageContent(msg)}\n\n`;
+        // 带 #消息id：模型要用它调用 :[>react 点表情（没有 id 它会拿用户 id 当消息 id，404）
+        question += `#${msg.id} ${name}：${humanizeMessageContent(msg)}\n\n`;
       }
       const echoCount = batch.filter((m) => m._echo).length;
       this.log.info(
@@ -1021,7 +1901,8 @@ export class Session {
       let t0 = Date.now();
       let answer = await this._ask(offlinePrefix + question, false, { images });
       this._rateLimitedUntil = 0; // 成功一次就解除冷却
-      this.log.info(`← GLM ${((Date.now() - t0) / 1000).toFixed(1)}s · ${String(answer).length} 字 · ${preview(answer, 140)}`);
+      this._resetRateLimitState(); // 退避计数 + 断流提示标记一并清零
+      this.log.info(`← ${this.backend?.provider === 'qianwen-web' ? '千问' : this.backend?.provider === 'yuanbao-web' ? '元宝' : 'GLM'} ${((Date.now() - t0) / 1000).toFixed(1)}s · ${String(answer).length} 字 · ${preview(answer, 140)}`);
 
       // 3) 工具调用循环（Scratch: repeatUntil(size(分词) < 2)）
       // 原版每轮开头先判断分词长度：<2 时整个循环体都不执行，最终回复只发一次。
@@ -1035,95 +1916,140 @@ export class Session {
         // 3a) 标记前的正文先发出去（Scratch: 分词[1] != "" -> botSendMessage）
         const lead = segments[0];
         if (lead && lead.trim() && lead.trim() !== SILENCE) {
-          await this._send(lead.trim());
+          await this._send(lead.trim(), { echo: false });
         }
 
-        // 3b) 执行工具：Scratch 里 call["ai.调用工具"](`:[>${分词[1]}`) 会重新拼回 ":[>" 前缀
-        // 模型常在工具调用后面补一句 【SILENCE】 或把"结果："也写进来，必须先清洗
-        const toolCmd = sanitizeToolCall(segments[1]);
+        // 3b) 一轮回复里模型经常连续写多个工具（实测：一次贴 4 个 :[>sendImage 要发 4 张图）。
+        //     以前每轮只执行 segments[1]，后面几个被直接丢掉（只发出 1 张图）；
+        //     现在按顺序全部执行、把结果合并成一份再续问——同一次回复里多工具不额外花请求。
+        const resultParts = [];
+        let stopped = false;
+        for (const rawSeg of segments.slice(1)) {
+          const toolCmd = sanitizeToolCall(rawSeg);
+          if (!toolCmd || toolCmd === ':[>') continue;
 
-        const toolName = toolCmd.replace(/^:\[>/, '').split(/[\s{[(]/)[0] || '?';
-        const toolArg = toolCmd.replace(/^:\[>/, '').slice(toolName.length);
+          const toolName = toolCmd.replace(/^:\[>/, '').split(/[\s{[(]/)[0] || '?';
+          const toolArg = toolCmd.replace(/^:\[>/, '').slice(toolName.length);
 
-        // thinking 是"旋钮"工具，模型爱把正文写在工具后面（实测：
-        // ":[>thinkingdeep 算完了，最大公约数是 3。辗转相除…"）——那段正文会被当成
-        // 工具参数吞掉，续问后模型又 SILENCE，答案整条发不出去。这里把档位拆出来，
-        // 剩下的当回复正文直接进发送流程，还省掉一次续问请求。
-        if (/^thinking(fast|deep|max)?$/.test(toolName)) {
-          const m = toolArg.match(/^\s*(fast|deep|max)\b/i);
-          const level = (m?.[1] || toolName.match(/(fast|deep|max)$/)?.[1] || '').toLowerCase();
-          const rest = (m ? toolArg.slice(m[0].length) : toolArg).trim();
-          if (level) {
-            this.setThinking(level);
-            this.log.info(`⚙ thinking → ${level}${rest ? ' · 附带正文' : ''}`);
-          }
-          if (rest && rest !== SILENCE) {
-            answer = rest; // 正文已在手，直接进最终回复流程
-            break;
-          }
-          if (!level) {
-            // 没档位也没正文：让模型重说（正常工具回填路径）
-            answer = await this._ask(`工具：${toolCmd}\n结果：Error: thinking 需要 fast/deep/max 之一（如 :[>thinkingdeep）\n\n`, true);
-            rounds += 1;
+          // thinking 是"旋钮"工具，模型爱把正文写在工具后面（实测：
+          // ":[>thinkingdeep 算完了，最大公约数是 3。辗转相除…"）——那段正文会被当成
+          // 工具参数吞掉。这里把档位拆出来，剩下的当回复正文直接进发送流程。
+          if (/^thinking(fast|deep|max)?$/.test(toolName)) {
+            const m = toolArg.match(/^\s*(fast|deep|max)\b/i);
+            const level = (m?.[1] || toolName.match(/(fast|deep|max)$/)?.[1] || '').toLowerCase();
+            const rest = (m ? toolArg.slice(m[0].length) : toolArg).trim();
+            if (level) {
+              this.setThinking(level);
+              this.log.info(`⚙ thinking → ${level}${rest ? ' · 附带正文' : ''}`);
+            }
+            if (rest && rest !== SILENCE) {
+              answer = rest; // 正文已在手，直接进最终回复流程，不再续问
+              stopped = true;
+              break;
+            }
+            if (!level) {
+              resultParts.push(`工具：${toolCmd}\n结果：Error: thinking 需要 fast/deep/max 之一（如 :[>thinkingdeep）\n\n`);
+            } else {
+              resultParts.push(`工具：${toolCmd}\n结果：思考强度已设为 ${level}\n\n`);
+            }
             continue;
           }
-          // 有档位没正文：调档完成，问模型接下来说什么
-          answer = await this._ask(`工具：${toolCmd}\n结果：思考强度已设为 ${level}\n\n`, true);
-          rounds += 1;
-          continue;
-        }
 
-        this.log.info(`⚙ 工具 ${toolName}${toolArg.trim() ? ` 参数=${preview(toolArg, 60)}` : ''}`);
-        const toolStart = Date.now();
-        const result = await this.bot.toolRunner.run(toolCmd, {
-          conversationId: this.id,
-          botUserId: this.bot.driver?.botUserId,
-          botName: this.bot.config.name,
-          setThinking: (level) => this.setThinking(level),
-          getHistory: (n) => this.getRecentMessages(n),
-          toggleReaction: (messageId, emoji) => this.bot.driver?.toggleReaction?.(this.id, messageId, emoji),
-          sendImageFromUrl: (url) => this.bot.driver?.sendImageFromUrl?.(this.id, url),
-          getUser: (userId) => this.bot.driver?.getUser?.(userId),
-          muteMember: (userId, opts) => this.bot.driver?.muteMember?.(this.id, userId, opts),
-          kickMember: (userId) => this.bot.driver?.removeMember?.(this.id, userId),
-          listJoinRequests: () => this.bot.driver?.getJoinRequests?.(this.id, { pendingOnly: true }),
-          reviewJoinRequest: (requestId, approved) => this.bot.driver?.reviewJoinRequest?.(requestId, approved),
-        });
-        this.log.info(`⚙ 结果 ${toolName} ${Date.now() - toolStart}ms · ${preview(result, 160)}`);
-
-        // 同一个工具、同样的错误连续来两次 → 模型卡死了，别再拿请求去撞墙
-        // （实测 :[>thinkingmax<done/> 连错 3 轮，白白烧掉 3 次请求）
-        if (/^<未定义的工具|^Error:/.test(String(result).trim())) {
-          if (toolCmd === lastFailedCmd) {
-            this.log.warn(`工具 ${toolName} 连续失败两次，停止重试（避免一直烧请求），本轮到这里`);
-            break;
+          this.log.info(`⚙ 工具 ${toolName}${toolArg.trim() ? ` 参数=${preview(toolArg, 60)}` : ''}`);
+          // 无参工具后面粘着的正文不该被吞成参数（实测 ":[>members <msg/> 67的67次方算出来了…"，
+          // 那段话进了 members 的参数直接丢失）——先把正文单独发出，再执行干净的工具调用
+          const NO_ARG_TOOLS = new Set(['gettime', 'getonlineusers', 'members', 'groupinfo']);
+          let execCmd = toolCmd;
+          if (NO_ARG_TOOLS.has(toolName.toLowerCase())) {
+            const rest = toolArg.replace(/<msg\/>/g, ' ').replace(/<done\/>/g, ' ').trim();
+            if (rest) {
+              this.log.info(`⚙ 无参工具 ${toolName} 后面的正文单独发出（${rest.length} 字）`);
+              await this._send(rest, { echo: false });
+            }
+            execCmd = `:[>${toolName}`;
           }
-          lastFailedCmd = toolCmd;
-        } else {
-          lastFailedCmd = '';
+          const toolStart = Date.now();
+          const result = await this.bot.toolRunner.run(execCmd, {
+            conversationId: this.id,
+            botUserId: this.bot.driver?.botUserId,
+            botName: this.bot.config.name,
+            setThinking: (level) => this.setThinking(level),
+            getHistory: (n) => this.getRecentMessages(n),
+            toggleReaction: (messageId, emoji) => this.bot.driver?.toggleReaction?.(this.id, messageId, emoji),
+            sendImageFromUrl: (url) => this.bot.driver?.sendImageFromUrl?.(this.id, url),
+            sendStickerFromUrl: (url) => this.bot.driver?.sendStickerFromUrl?.(this.id, url),
+            recallMessage: async (messageId) => {
+              const id = messageId ?? this.lastSentIds[this.lastSentIds.length - 1];
+              if (id == null) return '（没有可撤回的消息）';
+              if (typeof this.bot.driver?.recallMessage !== 'function') return '（当前驱动不支持撤回）';
+              await this.bot.driver.recallMessage(this.id, id);
+              return `已撤回消息 #${id}`;
+            },
+            getUser: (userId) => this.bot.driver?.getUser?.(userId),
+            listGroupFiles: (opts) => this.bot.driver?.listGroupFiles?.(this.id, opts),
+            communityApi: (method, p, opts) => this.bot.driver?.communityApi?.(method, p, opts),
+            muteMember: async (userId, opts) => {
+              if (this._adminDenied()) return ADMIN_DENIED;
+              return this.bot.driver?.muteMember?.(this.id, userId, opts);
+            },
+            kickMember: async (userId) => {
+              if (this._adminDenied()) return ADMIN_DENIED;
+              return this.bot.driver?.removeMember?.(this.id, userId);
+            },
+            listJoinRequests: async () => {
+              if (this._adminDenied()) return ADMIN_DENIED;
+              return this.bot.driver?.getJoinRequests?.(this.id, { pendingOnly: true });
+            },
+            reviewJoinRequest: async (requestId, approved) => {
+              if (this._adminDenied()) return ADMIN_DENIED;
+              return this.bot.driver?.reviewJoinRequest?.(requestId, approved);
+            },
+          });
+          this.log.info(`⚙ 结果 ${toolName} ${Date.now() - toolStart}ms · ${preview(result, 160)}`);
+
+          // 同一个工具、同样的错误连续来两次 → 模型卡死了，别再拿请求去撞墙
+          // （实测 :[>thinkingmax<done/> 连错 3 轮，白白烧掉 3 次请求）
+          if (/^<未定义的工具|^Error:/.test(String(result).trim())) {
+            if (toolCmd === lastFailedCmd) {
+              this.log.warn(`工具 ${toolName} 连续失败两次，停止重试（避免一直烧请求），本轮到这里`);
+              stopped = true;
+              break;
+            }
+            lastFailedCmd = toolCmd;
+          } else {
+            lastFailedCmd = '';
+          }
+
+          // 工具名不存在（模型自己编了 retrieve/search/JSON 参数之类）：
+          // 明确告诉它"未定义"，同时把完整工具清单再发一遍。
+          let part = `工具：${toolCmd}\n结果：${result}\n\n`;
+          if (isUnknownToolResult(result)) {
+            this.log.warn('模型调用了未定义的工具，已把完整工具清单重新发一遍');
+            part = [
+              `（系统）${result}`,
+              '你写的那条不是有效工具调用。工具名必须与下面清单完全一致，不能自己发明，也不要在工具名后面加 JSON/括号参数。',
+              '如果这件事本来不需要工具，就直接用自然语言回答，不要输出任何 :[> 标记。',
+              '',
+              '完整工具清单：',
+              this.bot.toolDefinitions,
+              '',
+              `错误详情：${String(result)}`,
+              '',
+            ].join('\n');
+          }
+          resultParts.push(part);
         }
 
-        // 工具名不存在（模型自己编了 retrieve/search/JSON 参数之类）：
-        // 明确告诉它"未定义"，同时把完整工具清单再发一遍——它照着自己记的发明语法，
-        // 只回一句"未定义"往往还会接着瞎猜。
-        let toolContext = `工具：${toolCmd}\n结果：${result}\n\n`;
-        if (isUnknownToolResult(result)) {
-          this.log.warn('模型调用了未定义的工具，已把完整工具清单重新发一遍');
-          toolContext = [
-            `（系统）${result}`,
-            '你写的那条不是有效工具调用。工具名必须与下面清单完全一致，不能自己发明，也不要在工具名后面加 JSON/括号参数。',
-            '如果这件事本来不需要工具，就直接用自然语言回答，不要输出任何 :[> 标记。',
-            '',
-            '完整工具清单：',
-            this.bot.toolDefinitions,
-            '',
-            `错误详情：${String(result)}`,
-            '',
-          ].join('\n');
+        if (stopped) break;
+        if (resultParts.length === 0) {
+          // 只有空工具标记没有可执行内容：当作模型说完，避免把原始 :[> 发出去
+          answer = SILENCE;
+          break;
         }
+        const toolContext = resultParts.join('\n');
         t0 = Date.now();
         answer = await this._ask(toolContext, true);
-        this.log.info(`← GLM 续问 ${((Date.now() - t0) / 1000).toFixed(1)}s · ${String(answer).length} 字 · ${preview(answer, 120)}`);
+        this.log.info(`← ${this.backend?.provider === 'qianwen-web' ? '千问' : this.backend?.provider === 'yuanbao-web' ? '元宝' : 'GLM'} 续问 ${((Date.now() - t0) / 1000).toFixed(1)}s · ${String(answer).length} 字 · ${preview(answer, 120)}`);
         rounds += 1;
       }
       if (rounds >= this.bot.config.maxToolRounds) {
@@ -1135,6 +2061,14 @@ export class Session {
       //    回声轮（我们自己刚说的话）拿到空正文，就是模型不想接着说，属于正常收尾，
       //    如果这时也去兜底，就会出现"机器人自言自语"（真实踩过这个坑）。
       let finalText = answer.trim();
+      // 工具循环被打断（连续失败/达到上限）后，残留的工具调用标记绝不能发到群里
+      // （真实事故：ccw 连错两次停止重试后，":[>ccw" 原样发到了群聊）
+      const strippedTools = finalText.replace(/:\[>[a-zA-Z0-9_]*(?:\s|[^\s:]|$)[^\n]*/g, '').trim();
+      // 上面这条会把工具名后同一行的参数一并清掉；若清完一行只剩工具标记，等于删掉该行
+      if (strippedTools !== finalText) {
+        this.log.warn(`最终回复含残留工具标记，已剔除后发送（${finalText.length} → ${strippedTools.length} 字）`);
+        finalText = strippedTools;
+      }
       const blocked = isGuardRefusal(finalText);
       if (!finalText || blocked) {
         if (!hasRealMessage) {
@@ -1152,7 +2086,13 @@ export class Session {
       if (finalText && finalText !== SILENCE && !isDuplicate) {
         // 日志打清洗后的正文（不然会看到 <done/>/<msg/> 这些不该发出去的标记）
         const sentText = await this._send(finalText);
-        if (sentText) this.log.info(`✓ 发出 ${sentText.length} 字 · ${preview(sentText, 220)}`);
+        if (sentText) {
+          this.log.info(`✓ 发出 ${sentText.length} 字 · ${preview(sentText, 220)}`);
+          // 原始轮发的内容也记进 recent：不然回声轮把同一段话原样再说一遍
+          // 不会被 isDuplicate 拦住（真实事故：同一句+同一张图在群里刷了两遍）
+          this.chain.recent.push(normalizeForCompare(sentText));
+          if (this.chain.recent.length > 3) this.chain.recent.shift();
+        }
       } else if (isDuplicate) {
         this.chain.count = 0;
         this.log.info('与上一条重复，停止续发');
@@ -1167,8 +2107,10 @@ export class Session {
         // 关键：这一批消息还没被模型看到 → 原样放回队列，恢复后一起补喂
         this.pending.unshift(...batch);
         this._downtimeCount += batch.filter((m) => !m._echo).length;
-        this._rateLimitedUntil = Date.now() + this._cooldownMs();
-        this.log.warn(`chatglm 限流：${batch.length} 条消息已收回队列，${Math.round(this._cooldownMs() / 1000)}s 后重试 · ${preview(msg, 100)}`);
+        this._rlCount += 1;
+        const cool = this._backoffCooldownMs();
+        this._rateLimitedUntil = Date.now() + cool;
+        this.log.warn(`chatglm 限流（第 ${this._rlCount} 次）：${batch.length} 条消息已收回队列，${Math.round(cool / 1000)}s 后重试 · ${preview(msg, 100)}`);
         // 收回去的如果全是自己的回声续发，没必要在群里喊"缓一下"——
         // 真人不会为自己没说完的话向群里道歉；等冷却结束静默补发即可。
         const hasRealMsg = this.pending.some((m) => !m._echo);
@@ -1176,8 +2118,8 @@ export class Session {
           await this._notifyRateLimited();
         } else {
           this.log.info('收回的都是回声续发，静默冷却（不群内提示）');
-          // 纯续发也不用等满 60s：几秒后补上就行，别让第二句气泡迟到一分钟
-          this._rateLimitedUntil = Date.now() + Math.min(this._cooldownMs(), 8000);
+          // 纯续发也不用等满退避：几秒后补上就行，别让第二句气泡迟到一分钟
+          this._rateLimitedUntil = Date.now() + Math.min(cool, 8000);
         }
         this._scheduleRetry();
       } else if (/4016|40102|40103|token/i.test(msg)) {
@@ -1204,8 +2146,11 @@ export class Session {
       // 主对话限流（429/10061）→ 有降级通道就用免费模型顶一轮，群里无感知；
       // 降级也失败则把原错误抛回去，走原有的"收回队列 + 冷却补喂"流程（不丢消息）。
       const fb = this.bot.fallback;
-      if (fb?.available && RATE_LIMIT_RE.test(String(e.message || e))) {
-        this.log.warn(`主模型限流（${preview(String(e.message), 80)}），降级到备用通道 ${fb.models.join('→')} 顶一轮`);
+      const emsg = String(e.message || e);
+      const mainDown = RATE_LIMIT_RE.test(emsg) || /鉴权失败|HTTP 401/.test(emsg)
+        || this.backend?.provider === 'qianwen-web' || this.backend?.provider === 'yuanbao-web';
+      if (fb?.available && mainDown) {
+        this.log.warn(`主模型限流/异常（${preview(emsg, 80)}），降级到备用通道 ${fb.models.join('→')} 顶一轮`);
         let history = [];
         try { history = await this.getRecentMessages(20); } catch { /* 拿不到历史就裸奔 */ }
         try {
@@ -1292,13 +2237,18 @@ export class Session {
   }
 
   /**
-   * 下载群里的图片并上传到 chatglm，换成 GLM 能吃的 file_id。
-   * GLM 只认「先上传得到的 file_id」，直接给 URL 会被静默忽略（已实测）。
+   * 下载群里的图片并准备给当前后端：
+   *  - GLM：上传到 chatglm 换成 file_id（GLM 只认先上传得到的 file_id，直接给 URL 会被静默忽略）
+   *  - 千问国内版：直接把 {buffer, mime, name} 交给 QianwenBackend，客户端以 data URL 内联发送
+   *    （实测 data URL 走 image/url 卡片可被模型看到，省掉千问 OSS 上传/签名）
+   *  - 元宝：把公网直链 {url, mime} 交给 YuanbaoBackend，放进 multimedia（元宝服务端自行抓取）
    *
    * Kuke 自己的存储地址需要 Bot 鉴权，裸 fetch 会 401/403 → 带 Authorization。
    */
   async _prepareImages(items) {
     const out = [];
+    const forQianwen = this.backend?.provider === 'qianwen-web';
+    const forYuanbao = this.backend?.provider === 'yuanbao-web';
     for (const item of items) {
       const url = typeof item === 'string' ? item : item.url;
       const thumb = typeof item === 'string' ? '' : item.thumb;
@@ -1349,6 +2299,23 @@ export class Session {
             mime.split(';')[0].trim().toLowerCase()
           ] || '.png';
           name = `${name || 'image'}${ext}`;
+        }
+        if (forYuanbao) {
+          // 元宝：把公网直链交给 YuanbaoWebClient 放进 multimedia
+          out.push({ url: used, mime: baseMime || 'image/jpeg', name });
+          this.log.info(`图片已备好（元宝 multimedia）: ${name}（${(buf.length / 1024).toFixed(0)}KB, ${shorten(used)}）`);
+          continue;
+        }
+        if (forQianwen) {
+          // 千问国内版：保留原始字节，由 QianwenWebClient 内联成 data URL
+          const imgMime = baseMime.startsWith('image/')
+            ? baseMime
+            : ({ png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', bmp: 'image/bmp' }[
+              (name.match(/\.([a-z0-9]+)$/i) || [])[1]?.toLowerCase() || ''
+            ] || 'image/png');
+          out.push({ buffer: buf, mime: imgMime, name, url: used });
+          this.log.info(`图片已备好（千问国内版内联）: ${name}（${(buf.length / 1024).toFixed(0)}KB, ${shorten(used)}）`);
+          continue;
         }
         const up = await this.bot.client.uploadFile(buf, name);
         if (up?.file_id) {
@@ -1461,6 +2428,28 @@ export function sanitizeToolCall(raw) {
  */
 export function isSystemNotice(content) {
   return /(添加了机器人|移除了机器人|移出.*机器人|加入了群聊|退出了群聊|撤回了一条消息)/.test(String(content || ''));
+}
+
+/**
+ * 把一段文本按 Markdown 图片 `![alt](url)` 拆成有序片段：
+ * [{type:'text', text}, {type:'image', url, alt}, ...]。用于出站把图片转成真正的图片消息。
+ */
+export function parseMarkdownImageSegments(text) {
+  const s = String(text ?? '');
+  const re = /!\[([^\]]*)\]\(\s*(https?:\/\/[^)\s]+)\s*\)/gi;
+  const out = [];
+  let last = 0;
+  let m;
+  while ((m = re.exec(s))) {
+    const before = s.slice(last, m.index);
+    if (before.trim()) out.push({ type: 'text', text: before });
+    out.push({ type: 'image', url: m[2], alt: m[1] || '' });
+    last = re.lastIndex;
+  }
+  const tail = s.slice(last);
+  if (tail.trim()) out.push({ type: 'text', text: tail });
+  if (!out.length && s.trim()) out.push({ type: 'text', text: s });
+  return out;
 }
 
 /**

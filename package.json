@@ -13,7 +13,9 @@
   "scripts": {
     "start": "node src/cli.js",
     "demo": "node src/cli.js --demo",
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs",
+    "qianwen:login": "node tools/qianwen-login.mjs",
+    "yuanbao:login": "node tools/yuanbao-login.mjs"
   },
   "license": "MIT",
   "private": true,

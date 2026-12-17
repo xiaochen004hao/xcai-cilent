@@ -7,10 +7,19 @@ const COLORS = {
   reset: '\x1b[0m', dim: '\x1b[2m', green: '\x1b[32m',
 };
 
+/** 最近日志环形缓冲 + 订阅者（给本地控制台的实时日志面板用） */
+const RING_MAX = 400;
+const ring = [];
+const listeners = new Set();
+
 function ts() {
   const d = new Date();
   const p = (n, w = 2) => String(n).padStart(w, '0');
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)}`;
+}
+
+function plainTs() {
+  return ts();
 }
 
 /**
@@ -30,6 +39,18 @@ export function createLogger(opts = {}) {
     const prefix = `${c.dim}[${ts()}]${c.reset} ${c[level]}${label}${c.reset}${rawTag ? ` ${c.dim}${rawTag}${c.reset}` : ''}`;
     const stream = level === 'error' ? console.error : level === 'warn' ? console.warn : console.log;
     stream(prefix, ...args);
+    // 控制台订阅：纯文本行（不带颜色），不参与终端输出
+    try {
+      const text = args.map((a) => (typeof a === 'string' ? a : (() => {
+        try { return JSON.stringify(a); } catch { return String(a); }
+      })())).join(' ');
+      const entry = { ts: plainTs(), level, tag: rawTag, text };
+      ring.push(entry);
+      if (ring.length > RING_MAX) ring.splice(0, ring.length - RING_MAX);
+      for (const fn of listeners) {
+        try { fn(entry); } catch { /* 订阅者异常不影响主流程 */ }
+      }
+    } catch { /* 日志不能反过来拖垮主流程 */ }
   };
 
   return {
@@ -44,6 +65,18 @@ export function createLogger(opts = {}) {
     },
     level: min,
   };
+}
+
+/** 订阅新日志（返回取消函数）；用于控制台 SSE 日志流 */
+export function subscribeLogs(fn) {
+  listeners.add(fn);
+  return () => listeners.delete(fn);
+}
+
+/** 最近 N 条日志（按时间正序） */
+export function recentLogs(limit = 200) {
+  const n = Math.max(1, Math.min(RING_MAX, Number(limit) || 200));
+  return ring.slice(-n);
 }
 
 /** 日志里预览一段文本：压平换行、限长，避免一条日志刷屏 */

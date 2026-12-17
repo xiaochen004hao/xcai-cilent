@@ -21,6 +21,12 @@ test('react：点表情/取消/坏参数', async () => {
   await runner.run(':[>react1002 🎉', ctx);
   assert.deepEqual(calls[1], { messageId: 1002, emoji: '🎉' });
 
+  // 模型把正文/<msg/> 粘在表情后面时：只取第一个短词当表情，别整段传给 Kuke（会 422）
+  await runner.run(':[>react1003 👍 <msg/> 傻不傻的不知道，反正人家现在官方认领了', ctx);
+  assert.deepEqual(calls[2], { messageId: 1003, emoji: '👍' });
+  await runner.run(':[>react1004 <msg/> 只回嘴不想点表情', ctx);
+  assert.deepEqual(calls[3], { messageId: 1004, emoji: '👍' });
+
   const bad = await runner.run(':[>react', ctx);
   assert.match(bad, /^Error:/);
   const bad2 = await runner.run(':[>reactabc', ctx);
@@ -352,7 +358,10 @@ test('mute/kick/review：管理员工具转发与格式校验', async () => {
     reviewJoinRequest: async (rid, approved) => calls.push(['review', rid, approved]),
   };
   assert.match(await runner.run(':[>mute694 10', ctx), /已禁言用户 694 10 分钟/);
-  assert.match(await runner.run(':[>mute694', ctx), /已解除用户 694/);
+  // 真实事故：省略分钟数必须报错，不能当成解禁（"禁言0.2"被误操作成解禁）
+  assert.match(await runner.run(':[>mute694', ctx), /禁言必须带分钟数/);
+  assert.equal(calls.filter((c) => c[0] === 'mute').length, 1, '省略分钟数不得真的调用 mute');
+  assert.match(await runner.run(':[>mute694 0', ctx), /已解除用户 694/);
   assert.match(await runner.run(':[>kick694', ctx), /已将用户 694 移出/);
   const listed = await runner.run(':[>review', ctx);
   assert.match(listed, /申请#31/);
@@ -372,4 +381,100 @@ test('mute/kick/review：管理员工具转发与格式校验', async () => {
   const empty = createToolRunner();
   const r2 = await empty.run(':[>review', { conversationId: 'x', listJoinRequests: async () => [], reviewJoinRequest: async () => {} });
   assert.match(r2, /没有待审批/);
+});
+
+test('files / teamup / square / ccw：群文件与社区信息工具', async () => {
+  const calls = [];
+  const runner = createToolRunner({
+    listGroupFiles: async (cid, opts) => { calls.push(['files', cid, opts]); return [{ id: 1, name: '设定.png', size: 99 }]; },
+    communityApi: async (method, p, opts) => { calls.push([method, p, opts]); if (p === '/posts/feed') return [{ id: 9, content: '今天做了个小游戏', like_count: 3 }]; if (p.startsWith('/users/')) return { id: 643, ccw_student_oid: 'abc', ccw_name: '小陈' }; return [{ id: 5, nickname: '美术', description: '找程序搭子' }]; },
+    getGroupInfo: async () => ({ announcement: '群规' }),
+  });
+  const ctx = { conversationId: '1474' };
+  const files = JSON.parse(await runner.run(':[>files设定', ctx));
+  assert.equal(files[0].名称, '设定.png');
+  assert.equal(calls[0][2].q, '设定');
+  const team = JSON.parse(await runner.run(':[>teamup美术', ctx));
+  assert.equal(team[0].nickname, '美术');
+  assert.equal(calls[1][1], '/teamup/profiles');
+  assert.equal(calls[1][2].query.search, '美术');
+  const square = JSON.parse(await runner.run(':[>square', ctx));
+  assert.equal(square[0].内容, '今天做了个小游戏');
+  assert.equal(calls[2][2].query.scope, 'square');
+  const ccw = JSON.parse(await runner.run(':[>ccw643', ctx));
+  assert.equal(ccw.ccw_name, '小陈');
+});
+
+test('react：英文表情名映射成 emoji（服务端只收 emoji）', async () => {
+  const reactions = [];
+  const runner = createToolRunner();
+  const ctx = { conversationId: 'g', toggleReaction: async (mid, emoji) => reactions.push([mid, emoji]) };
+  await runner.run(':[>react1573714 thumbsup', ctx);
+  await runner.run(':[>react1573714 fire', ctx);
+  await runner.run(':[>react1573714 👍', ctx);
+  assert.deepEqual(reactions, [[1573714, '👍'], [1573714, '🔥'], [1573714, '👍']]);
+});
+
+test('stickers：搜群表情包 + 收藏，按关键词过滤', async () => {
+  const runner = createToolRunner();
+  const ctx = {
+    conversationId: '2248',
+    communityApi: async (method, path) => {
+      if (method === 'GET' && path === '/conversations/2248/emojis') {
+        return [
+          { id: 1, name: '举双手', url: 'https://k.example/1.gif' },
+          { id: 2, name: '鼓掌', url: 'https://k.example/2.gif' },
+        ];
+      }
+      if (method === 'GET' && path === '/stickers/favorites') {
+        return [{ asset_id: 9, url: 'https://k.example/fav.png' }];
+      }
+      throw new Error('unknown path');
+    },
+  };
+  const out = await runner.run(':[>stickers举', ctx);
+  assert.match(out, /本群表情包 1\/2/);
+  assert.ok(out.includes('举双手：https://k.example/1.gif'), '关键词命中的表情要给出 url');
+  assert.doesNotMatch(out, /鼓掌/);
+  assert.match(out, /收藏表情包 1/);
+  // 用户令牌没配 → 给可读提示而不是崩
+  const out2 = await runner.run(':[>stickers', { conversationId: '2248', communityApi: async () => { throw new Error('未配置 XCAI_KUKE_USER_TOKEN'); } });
+  assert.match(out2, /不可用/);
+  assert.match(out2, /XCAI_KUKE_USER_TOKEN/);
+});
+
+test('ccwsearch：搜学生/表情包/帖子（CCW 开放接口）', async () => {
+  const runner = createToolRunner();
+  const calls = [];
+  const fakeFetch = async (url, init) => {
+    calls.push({ url: String(url), body: JSON.parse(init.body) });
+    const json = (body) => new Response(JSON.stringify({ code: 200, msg: 'ok', body }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    if (String(url).includes('es_student/search')) {
+      return json({ data: [{ name: '小明', studentNumber: '10086', followerCount: 311, creationCount: 116, bio: '隔岸观火' }] });
+    }
+    if (String(url).includes('emoji/all')) {
+      return json([
+        { name: '举双手', imageUrl: 'https://ccw.example/1.png' },
+        { name: '鼓掌', imageUrl: 'https://ccw.example/2.png' },
+      ]);
+    }
+    if (String(url).includes('post/search')) {
+      return json({ data: [{ title: 'GameJam 报名帖', author: { name: '酷可mc' } }] });
+    }
+    return json({});
+  };
+  const ctx = { _fetch: fakeFetch };
+  // 同时搜学生+表情
+  const both = await runner.run(':[>ccwsearch举', ctx);
+  assert.match(both, /【CCW 学生/);
+  assert.match(both, /【CCW 表情包 1\/2】/);
+  assert.ok(both.includes('举双手：https://ccw.example/1.png'), '表情搜索结果要带图片直链');
+  // 指定类型
+  const post = await runner.run(':[>ccwsearch帖子:gamejam', ctx);
+  assert.match(post, /【CCW 帖子 1】/);
+  assert.match(post, /GameJam 报名帖/);
+  // 空关键词
+  assert.match(await runner.run(':[>ccwsearch', ctx), /格式/);
+  // 学生搜索请求体带 keyword
+  assert.ok(calls.some((c) => c.url.includes('es_student/search') && c.body.keyword));
 });

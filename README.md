@@ -104,6 +104,18 @@ node src/cli.js --demo "小明：@XCAI 你好"          # 一句话
 | `XCAI_PERSIST_CREDENTIALS` | 否 | 是否保存轮换后的 refresh_token，**默认 true**（见下方「凭证轮换」） |
 | `XCAI_FALLBACK_BASE` / `XCAI_FALLBACK_KEY` / `XCAI_FALLBACK_MODELS` | 否 | 主对话限流降级的**任意 OpenAI 兼容服务商**（裸 Bearer）。实测两家：DeepSeek（`https://api.deepseek.com` + `deepseek-chat`，key 在 platform.deepseek.com，充值制约 1-2 元/百万 token）；豆包/火山方舟（`https://ark.cn-beijing.volces.com/api/v3` + 接入点 `ep-xxxx`，有免费额度）。配了以后主对话撞 429/10061 自动降级顶一轮，群里无感知；不配则走冷却等待 |
 | `XCAI_FALLBACK_TIMEOUT` | 否 | 降级请求超时毫秒，默认 20000 |
+| `XCAI_FALLBACK_PROVIDER` | 否 | 备用通道顺序：留空=自动（OpenAI 兼容优先 → 千问国内版 → 元宝）；可填 `openai` / `qianwen-web` / `yuanbao-web` 及逗号组合；主模型是某家时自动跳过该家 |
+| `XCAI_MAIN_PROVIDER` | 否 | **主模型提供方**：`chatglm`（默认，GLM-5.4 网页协议）、`qianwen-web`（千问国内版，`npm run qianwen:login`）、`yuanbao-web`（腾讯元宝 DeepSeek 思考模式，`npm run yuanbao:login`）；改完重启生效 |
+| `XCAI_YUANBAO_*` | 否 | 元宝凭证与模型：`XCAI_YUANBAO_SESSION_FILE`（默认 `.state/yuanbao-session.json`，启动自动加载）、`XCAI_YUANBAO_COOKIE`、`XCAI_YUANBAO_HEADERS`（签名头 JSON）、`XCAI_YUANBAO_CHAT_MODEL_ID`（默认 `deep_seek`，只要思考模式）、`XCAI_YUANBAO_AGENT_ID` / `PROJECT_ID` / `BASE` / `TIMEOUT` |
+| `XCAI_CONSOLE_PORT` | 否 | 本地运行期控制台端口（默认 0=关闭；`.env` 里已设 7788，`XCAI_CONSOLE=1` 也可开启） |
+| `XCAI_CONSOLE_HOST` | 否 | 控制台监听地址，默认 `127.0.0.1`；要让云端同步连进来才设 `0.0.0.0`（配合隧道/反代） |
+| `XCAI_CONSOLE_PASSWORD` | 否 | 控制台登录密码；不配则每次启动随机生成并打印在日志 |
+| `XCAI_STATE_SYNC_URL` / `XCAI_STATE_SYNC_TOKEN` | 否 | 本地↔云端 state 同步（云端指向本机控制台 `/api/state/sync`，两端同一个 token） |
+| `XCAI_STATE_SYNC_INTERVAL_MS` | 否 | 自动同步检查间隔，默认 60000（GitHub 模式每轮都拉取检查；HTTP 模式有变更才推） |
+| `XCAI_STATE_GH_TOKEN` | 否 | **GitHub 私密 Gist 同步**（推荐，不暴露本机）：GitHub token，只需 Gist 读写权限 |
+| `XCAI_STATE_GH_GIST` | 否 | Gist id；首次留空会自动创建私密 Gist 并把 id 打在日志里（之后两端都填这个 id） |
+| `XCAI_STATE_GH_FILE` | 否 | Gist 里的文件名，默认 `xcai-state.json` |
+| `XCAI_STATE_GH_API` | 否 | API 地址，默认 `https://api.github.com`（仅测试/代理用） |
 
 启动：
 
@@ -140,6 +152,58 @@ node tools/probe-context.mjs       # 验证多轮上下文是否真的续接（6
 
 > **消息 metadata 元素**：服务端对 metadata 是透传的（只保留 `file`/`gift`/`red_packet`/`group_todo`/`device` 等专用键），`at`/`quote`/`button`/`link`/`share_card`（机器人市场卡片、群邀请卡片）等全靠客户端渲染——所以**普通 bot 消息就能带 share_card 分享卡片，不需要用户 JWT**（Gandi3 原版私聊宣传就是这么发的）。但投票/红包/礼物消息必须走各自的端点创建，不能在 metadata 里夹带。
 
+### 千问国内版网页代理（qianwen-web：Qwen3.8-Flash，对话自动建在 XCAI 分组）
+
+`www.qianwen.com` 的聊天接口在 `chat2.qianwen.com`，用 **SSO Cookie（`tongyi_sso_ticket`，约 10 个月）+ XSRF** 鉴权。实测从 Node 直接请求就能通，通常**不需要浏览器票据/滑块**；只要 Cookie 未失效，部署在 Render 这类无浏览器环境也可用。高频/异常请求仍可能触发阿里云风控（返回 `FAIL_SYS_USER_VALIDATE / RGV587`），此时自动降级到 `glm-4-flash`，稍后自动恢复；持续被拦时在浏览器打开 www.qianwen.com 过一次验证后重跑 `npm run qianwen:login`。
+
+1. Edge 登录 `https://www.qianwen.com` → 打开 `edge://inspect/#remote-debugging` 开启「允许远程调试」并保持该标签页 → 运行 `npm run qianwen:login`，导出 `.state/qianwen-session.json`（cookie / xsrfToken / userId / deviceId，权限 600，启动自动加载）；也可手动填 `XCAI_QIANWEN_COOKIE`、`XCAI_QIANWEN_XSRF_TOKEN`、`XCAI_QIANWEN_USER_ID`、`XCAI_QIANWEN_DEVICE_ID`（`XCAI_QIANWEN_SESSION_FILE` 可改路径）。
+2. `.env` 写 `XCAI_MAIN_PROVIDER=qianwen-web` 重启即当主模型；当备用写 `XCAI_FALLBACK_PROVIDER=qianwen-web`；`XCAI_QIANWEN_MODEL` 默认 `tongyi-qwen38-flash-model`（Qwen3.8-Flash，快速模式 `chat_mode=quick`）；新建的千问会话统一放在 `XCAI_QIANWEN_GROUP_ID` 指定的分组（默认就是已建好的「XCAI」分组）。
+3. 会话记忆：每个群独立随机 `session_id`，首轮 `scene_param=first_turn`、`parent_req_id=0`，之后用上一轮请求 `req_id` 作 `parent_req_id` 且 `scene_param=continue_chat` 续接；`state.json` 存 `qianwenSessionId` / `qianwenParentReqId` / `aiProvider`，重启续接、切换模型自动新建并回填历史。
+   - **看图（多模态）**：群里发图时客户端把下载到的图片编成 data URL，放进 `image/url` 卡片（`messages[0].meta_data.resource_infos[].url`）随文字消息一起发（`mime_type=image/url` 在 `text/plain` 之前），模型能直接看图；无需千问 OSS 上传/签名。实测纯蓝图返回「蓝色」，url 的 `content` 字段留空不影响识别。
+   - **千问搜图/图片瀑布流**：回答正文里的 `[(image_waterfall_N)]` 占位符会在 `expandQianwenMedia` 中替换成标准 Markdown 图片 `![标题](url)`（URL 来自同条 SSE `meta_data.multi_load[].content.list[].image_url`），由 bot 出站流程下载→上传 Kuke 后发真图；无对应卡片的占位符直接剔除，不会把原始占位符发到群里。
+4. 与 GLM 设置兼容：`XCAI_THINKING`（fast/deep/max，每群独立、模型可用 :[>thinking 调整）、`XCAI_MAIN_PROVIDER` 在 chatglm / qianwen-web 之间切换（自动新建会话并回填历史）、`XCAI_FALLBACK_*` 降级通道都照常生效；控制台会按当前主模型显示「千问国内版 · 模型 Qwen3.8-Flash」或「GLM」。
+5. Cookie 失效（401/403 等）时：浏览器重新登录后重跑 `npm run qianwen:login` 即可，**不需要每 30 分钟刷新**；注意不要把导出的 Cookie 提交到 git（`.state/` 已在 .gitignore）。
+
+### 腾讯元宝网页代理（yuanbao-web：DeepSeek 思考模式）
+
+`yuanbao.tencent.com` 的对话接口 `POST /api/chat/{conversationId}` 返回 SSE，正文是增量 `data: {"type":"text","msg":"..."}`（思考过程在 `think` / `reasoning` 事件里，解析时剥离，不进群）。**只用 DeepSeek 思考模式**（`chatModelId=deep_seek`，`chatModelExtInfo.agentModeModelSetting.modelId=deep_seek`），不用 Hy4、也不用不思考的 `deep_seek_v3`——不思考时模型容易忽略系统提示词。
+
+1. 鉴权 = 登录 Cookie（`hy_token` / `hy_user` / `_qimei_*`）+ 浏览器 qimei SDK 生成的设备签名头（`X-Uskey` / `X-Timestamp` / `X-Bus-Params-Md5` 等）。这组签名与设备指纹 `_qimei_h38` 绑定、Node 侧难以复现，所以由 `npm run yuanbao:login` 通过 Edge 远程调试端口**被动抓一条浏览器真实发出的 `/api/chat` 请求头快照**（不篡改设备指纹、不调签名 SDK），导出 `.state/yuanbao-session.json`（权限 600，启动自动加载）。默认会自动往输入框填一句短测试消息触发抓包；加 `-- --passive` 则改为手动在页面发一句。
+2. `.env` 写 `XCAI_MAIN_PROVIDER=yuanbao-web` 重启即当主模型；也可在控制台的每群设置里单独选「元宝 · DeepSeek思考」。
+3. 会话记忆：每个群独立 `conversationId`，每轮把设定 + 历史 + 本轮消息完整拼进 `prompt`，群与群之间不串台；`state.json` 的 `platformSessions` 按提供方|模型分槽保存，切回元宝续接原会话并补记最近群聊。图片以公网直链放进 `multimedia`（Kuke 图床公网可达时模型可看图，否则会诚实说看不到）。
+4. 与 GLM 设置兼容：`:[>thinking` 照常可用、按群记档位（DeepSeek 固定思考不改请求，切回 GLM 生效）；主模型被拦（401/23000/21007）自动降级备用链。
+5. **签名头时效**：导出的签名头实测十几分钟内可复用，但高频请求或超时会触发风控甚至账号验证/申诉。**不要短时间高频重放**；一旦 401/23000/21007，在浏览器打开 `yuanbao.tencent.com` 完成验证（若跳到账号申诉页需先处理）后重跑 `npm run yuanbao:login`。因为依赖浏览器签名，纯无浏览器的云端环境（如 Render）无法长期无人值守，建议本机运行或定期重新导出。
+
+## 本地运行期控制台（可选，默认 `.env` 已开 7788）
+
+`npm start` 后浏览器打开 **http://127.0.0.1:7788**，输入 `XCAI_CONSOLE_PASSWORD`（`.env` 默认 `xcai-console-2026`，请改掉）。
+
+- **每群设置（控制台）**：会话页选中任意群后可直接改「启用模型」开关、模型（跟随全局 / 千问 Qwen3.8-Flash / 千问 Qwen-快速 / GLM-5.4）、思考强度（fast/deep/max），改动立即生效并落盘 `state.groupSettings`（清空会话记忆也不会丢；`PATCH /api/sessions/:id/settings`）。关闭「启用模型」后该群所有 AI 响应（含进群/系统事件/按钮）全部跳过。
+- **会话 / 接管**：看每个群成员角色、模型/会话、限流冷却、待处理队列；看最近消息（含系统事件/待处理）；「暂停接管」= 人工接管（消息只收不发，恢复后一起补处理）；「以机器人身份发送」直接替机器人说话（不触发 AI）；「模拟群友消息」走完整 AI 流程（本地测试不用真号）；可解除限流、清空会话记忆。
+- **配置**：热改 `echoLimit / thinking / model / batchMs / 限流退避 / 联网开关 / 备用通道` 等白名单字段，立即对运行中生效；非敏感项写入 `.state/runtime.json`，下次启动继续生效（每群已单独设置的模型/思考优先于全局默认）。
+- **实时日志**：SSE 实时看进程日志（可按级别过滤）。
+- **State 同步**：导出/导入 `state.json`、手动与云端同步。
+
+### 本地 ↔ 云端（Render）state 同步
+
+Render 免费实例没有持久磁盘，重启/重部署会丢 `.state`（GLM 会话记忆重开、私聊宣传重发）。两种方式，**推荐 GitHub Gist（不用暴露本机）**：
+
+**方式 1：GitHub 私密 Gist（推荐）**
+1. GitHub → Settings → Developer settings → Tokens 新建 token（classic 勾 `gist`；fine-grained 开 Gist 读写）；
+2. 本机 `.env` 填 `XCAI_STATE_GH_TOKEN=<token>`（`XCAI_STATE_GH_GIST` 可先留空）；
+3. 启动一次本机：首次推送会自动创建一个**私密 Gist**，日志里出现 `已创建 GitHub 私密 Gist，id=…`（同时记在 `.state/github-sync.json`）；
+4. Render 环境变量加：`XCAI_STATE_GH_TOKEN=<同一 token>`、`XCAI_STATE_GH_GIST=<刚创建的 id>`（本机也把这个 id 填进 `.env`）；
+5. 之后两端启动时先 `pull → merge` 再连 WS，每 60s 拉取/有变更推送。控制台「State 同步」里也能点「立即同步」。
+   （不用仓库文件而用私密 Gist：不会污染代码仓库，也不会因为提交 state 触发 Render 自动部署。）
+
+**方式 2：本机控制台 HTTP 端点（不想建 token 时）**
+1. 本机 `.env` 配 `XCAI_STATE_SYNC_TOKEN=<随机串>`，用 `cloudflared tunnel --url http://127.0.0.1:7788` 暴露控制台（或 `XCAI_CONSOLE_HOST=0.0.0.0` + 反代）；
+2. Render 加 `XCAI_STATE_SYNC_URL=https://<隧道地址>/api/state/sync` + 同一个 `XCAI_STATE_SYNC_TOKEN`；
+3. 云端启动先拉合并，之后本机有变更时推送。
+
+**合并规则**（幂等）：`welcomed` 并集（发过宣传永不重发）、`lastIds` 取较大值、`groupSettings` 同群取 `updatedAt` 较新、每个群会话取更新时间较新的一份且**两家会话 id 及 `platformSessions`（按 `平台|模型` 存的会话槽）并集保留**——来回切换 GLM/千问或千问不同模型时，切回旧平台/模型会续接它自己的会话并补记最近群聊，不再每次新建。
+**重要**：同步只解决「记忆/记录不丢」。**同一时间只能有一个实例在收消息**（两个实例同时连 WS 或轮询会各回一遍）；切换实例前先停掉另一个（Render 控制台可点 Suspend）。
+
 ## 4. 行为逻辑
 
 - **群聊会话**：`message.created` → 查 `GET /conversations/{id}` 判断群聊（有标题）→ 建一个 GLM 会话；首轮把系统提示词 + 最近 50 条历史 + 当前消息一次性发给 GLM，之后复用 `conversation_id`，不再重复注入历史。**每条群消息都会交给模型**，说不说由提示词里的沉默规则决定。
@@ -148,7 +212,7 @@ node tools/probe-context.mjs       # 验证多轮上下文是否真的续接（6
 - **群信息入上下文**：每个进程第一次说话前，会调 `GET /bot-api/conversations/{id}` 取群名、简介、公告、人数、慢速模式、进群方式，作为 `<群信息>` 注入一次，模型知道自己在哪个群、这里有什么规矩。
 - **新入群**：`bot.installed` → 只发一条 `<系统事件>XCAI 被拉进了群聊「xxx」</系统事件>` 事实，怎么打招呼由提示词里的 `<system_event>` 规则决定（不是代码里写死的欢迎语）。
 - **个人/私聊**：查询到的会话无标题或 `is_direct:true` → **只发宣传，不创建 GLM 会话**。文案在 `assets/宣传.txt`（改文案不用动代码），**每个会话一生只发一次**：内存 Set + `state.welcomed` 落盘双重去重，重启也不会重发。宣传节奏对齐 Gandi3 原版三段式：**开头**机器人市场分享卡片单独一条（`metadata.share_card type=bot`，bot_id/头像/简介/评分从 `getMe()` + 市场公开接口取真实值，普通 bot 消息就能带、**不需要用户 JWT**）→ **中间**宣传文案 → **最后**测试群邀请卡片（`type=group`，默认 Gandi3 积木里写死的 XCAI TEST 群 2248 + 固定邀请链接；`XCAI_TEST_GROUP_CARD` 可换）。发送失败只记日志，不影响主文案。
-- **工具循环**：GLM 回复按 `:[>` 切分 → 前置正文先发 → 执行工具 → 回填 `工具：:[>cmd\n结果：...` → 再问，最多 8 轮。工具全集：`getTime`、`getOnlineUsers`、`groupInfo`、`members`、`history`、`thinking`、`runPython`、`react`、`sendImage`（详见下方「工具全集」）。
+- **工具循环**：GLM 回复按 `:[>` 切分 → 前置正文先发 → **一条回复里连续写的多个工具按序全部执行**（如一次 4 个 `:[>sendImage` 发 4 张图，结果合并成一份回填再续问）→ 再问，最多 8 轮。工具全集：`getTime`、`getOnlineUsers`、`groupInfo`、`members`、`history`、`thinking`、`runPython`、`react`、`sendImage`（详见下方「工具全集」）。
   @ 规则：裸 `<at/>` 只 @ 当前说话人；按名单 @ 具体的人写 `<at id="643"/>`；@ 全体用 `<at_all/>`（渲染成「@全体成员」，服务端存成 `@全体`）。**多个 @ 写在同一行会被客户端粘成一串**（服务端存的是带空格的 `@a @b`，客户端渲染时把 mention 两边的空白吃掉了，插空格/插 `\n` 都无效），所以「一个个分别 @」由 `_splitMentions()` 拆成**多条消息**、一条一个人；名单已排除机器人自己。
 - **SILENCE**：模型明确输出 `【SILENCE】` 时不发送（这是它自己判断的“不该开口”）。
 - **安全拦截兜底**：如果回复是**空的**、或被 chatglm 平台安全策略换成了“非常抱歉 / 我无法提供 / 作为一个 AI”这类模板道歉，程序不会装死——先把这个事实告诉模型让它用自己的话重说一遍（拒绝、打岔、调侃都行），仍不行就用 `assets/兜底回复.txt` 里的一句真人话带过。同会话有冷却（`XCAI_GUARD_COOLDOWN_MS`，默认 30s）避免刷屏。
@@ -163,7 +227,8 @@ node tools/probe-context.mjs       # 验证多轮上下文是否真的续接（6
   `<now date/>` 日期、`<now weekday/>` 星期几。"说三次、每次报当前时间"＝ `现在是 <now/><msg 1000/>现在是 <now/><msg 1000/>现在是 <now/>`，
   **一次请求、三条真时间**。框架还有侦测：气泡里出现裸 `HH:MM(:SS)` 而没用 `<now/>` 时打 `疑似编造时间（该用 <now/>）`。
   `:[>getTime` 只留给"算时间差/推算"这类需要基准值的场景。
-- **工具全集（全部 bot-api 能力，无需用户登录）**：`getTime`、`getOnlineUsers`、`groupInfo`、`members`（成员名单 + 按 id @）、`history`（翻最近群聊记录，走 `before_id` 分页）、`thinking`（自调思考档）、`runPython`（Pyodide 沙箱）、`react`（给消息点/取消表情回应）、`sendImage`（下载网络图片→上传→发正规图片消息）。
+- **工具全集（全部 bot-api 能力，无需用户登录）**：`getTime`、`getOnlineUsers`、`groupInfo`、`members`（成员名单 + 按 id @）、`history`（翻最近群聊记录，走 `before_id` 分页）、`thinking`（自调思考档）、`runPython`（Pyodide 沙箱）、`react`（给消息点/取消表情回应）、`sendImage`（下载网络图片→上传→发正规图片消息）、`files`（按文件名搜当前群文件，走 bot-api）。
+- **社区工具（需可选用户令牌 `XCAI_KUKE_USER_TOKEN`）**：`teamup`（GameJam 组队中心搜队友/项目）、`square`（动态广场热门/话题帖子）、`ccw`（用户公开资料，含 CCW 号/粉丝/作品数）。这些是 `/api/v1` 用户接口，Bot Key 无权访问；客户端按服务端 `request_guard.py` 自动带客户端证明头（`sha256(METHOD|path|ts|nonce|KukeChat)`），没配令牌时工具会给可读提示，不影响其它功能。
 - **入站消息全字段**：`MessageRead` 的 `sender_title`（头衔）、`sender_level`（等级）、`reactions`（表情回应 👍×3）、`featured`（精华）、`recalled_at`（已撤回）、`voice_transcript`（语音转写）都会转成模型能读的标记。
 - **气泡带节奏**：分隔符可以写时间——`<msg 1000/>` ＝ 等 1 秒再发下一条（毫秒）。「先说你好，一秒后说哈哈哈，三秒后说再见」就是
   `你好<msg 1000/>哈哈哈<msg 3000/>再见`，**一次请求**把节奏排完，不用一轮一轮回头问模型。限制：单条最长 30s、一轮总等待最长 120s、最多 12 条，
@@ -171,7 +236,7 @@ node tools/probe-context.mjs       # 验证多轮上下文是否真的续接（6
 - **一次回复连发多条（省请求）**：模型把要连发的几条写在同一条回复里、用 `<msg/>` 隔开，`splitBubbles()` 逐条发成独立气泡——群友看到 N 条消息，但只花 **1 次请求**。以前是一条一条等回声，每句都要一次来回，很容易撞限流。`<msg/>` 本身不会发到群里；气泡之间默认停 300ms（`XCAI_MULTI_MSG_DELAY_MS`）像真人打字。**回声照旧**：N 条全部发完后，只用一条回声（多条之间用换行）回灌给模型，由它决定还要不要再说一轮。
   **但 `<done/>` 默认禁用**（`XCAI_ALLOW_DONE=false`）：实测模型几乎每句都加，等于把回声接力架空——收尾节奏归框架管（回声、护栏、SILENCE 判断都由代码主导）。提示词里的 `<done/>` 教段也已删除；确要开启时才恢复"结尾标 `<done/>` 结束链路 + `？/…/：` 结尾照样续接"的保险逻辑。
 - **思考档位映射**（THINKING_LEVELS）：fast→chat_mode 空串、deep→"thinking"、max→"deep_thinking"，reasoning_effort 恒为 high（2026-12-12 网页端三档抓包逐字段对比）。默认档位 deep（深度），兼顾质量与速度、比极致省限流。
-- **思考强度自调**：模型可用 `:[>thinkingfast` / `:[>thinkingdeep` / `:[>thinkingmax` 调整**自己下一轮**的思考强度（用户说"仔细想想"就调 deep/max，嫌慢就回 fast）。隔离规则：① 只改本群后端（每个群一份 config 副本），不影响其它群和全局默认；② 按群落盘 `state.sessions[id].thinking`，重启恢复；③ 工具结果只回给模型，推理过程（think 段）从不进入出站文本，群友看不到调用与档位。
+- **思考强度自调**：模型可用 `:[>thinkingfast` / `:[>thinkingdeep` / `:[>thinkingmax` 调整**自己下一轮**的思考强度（用户说"仔细想想"就调 deep/max，嫌慢就回 fast）。隔离规则：① 只改本群后端（每个群一份 config 副本），不影响其它群和全局默认；② 按群落盘 `state.sessions[id].thinking`，重启恢复；③ 工具结果只回给模型，推理过程（think 段）从不进入出站文本，群友看不到调用与档位。千问 Qwen3.8-Flash 不区分档位：工具照常可用并保存档位，但不改变千问请求内容（状态块固定「千问自动思考」），切回 GLM 时立即按保存的档位生效。
 - **日志**：所有会话内日志自动带 `群<id>` 标签（`XCAI/群2248`），群 ⇄ GLM 会话 id 在首次加载时打印映射（`群 2248 ⇄ GLM 6b1d3033…`）；每条消息有 `→ 提交 N 条 / 字数 / 思考档位`、`← GLM 1.2s / 字数 / 摘要`、`⚙ 工具名 参数 / 耗时`、`✓ 发出 字数`，多群并发时不会串。chatglm 429/限流与流内 `error` 会明确抛错并单独告警，不再伪装成"空回复"。
 - **出站清洗**：`cleanOutgoingText()` 在发送前统一去掉 chatglm 内置联网塞进正文的引用角标（`【turn0search6】`/`[turn0search12]`/`【citation:3】` 等）和"查了，…""我搜了下，…"这种机械开头——群友看到的就只是人话。清洗后的文本同时作为回声回灌，保证模型对齐真实观感。
 - **Markdown 渲染**：KukeChat 只有包在 `<markdown>` 里才渲染 Markdown。发消息前会自动判断：内容像 Markdown（代码块 / 列表 / 表格 / 粗体 / 链接 / 行内代码）才包，普通聊天保持纯文本；超长内容截到 7600 字符内。
@@ -182,6 +247,13 @@ node tools/probe-context.mjs       # 验证多轮上下文是否真的续接（6
   Bing 抓取那套（`src/search.js`、`:[>webSearch` 工具、`XCAI_WEB_SEARCH`）已**整体删除**，不留后门。
 - **REST 接口**：`Authorization: Bot <Key>`（同时带 `X-Kuke-Bot-Key`），所有失败都会在日志里给出状态码与原因。
 
+
+### 出站媒体与工具补充
+
+- **模型输出 `![alt](url)` 不会原样发群**：拆成「文字段/图片段」，图片走 下载→上传→正规图片消息（`sendImageFromUrl`），失败回一句“图片没发出来”，群里永远看不到原始 Markdown 语法；文字段照常发。
+- **图片缓存**：同一 URL 30 分钟内复用上传结果（不重复下载/上传）；全程内存 Buffer，不落临时文件。
+- **新工具**：`:[>sendSticker直链`（网络图片当表情包发，`<sticker src>`）、`:[>recall`（撤回机器人最近一条发出的消息）或 `:[>recall消息ID`。
+- **入站 `![](url)` 图片**：`_collectImageUrls` 已支持 Markdown 图片/`<img>`/metadata/类型=image，下载后传 chatglm 换 file_id 喂多模态模型。
 
 ### 消息元素与媒体
 
@@ -303,19 +375,25 @@ src/
   logger.js    分级日志 + 密钥脱敏
   bot.js       XCAIBot + Session（事件→会话→工具→回复）
   ai.js        GLMBackend（唯一 AI 服务）
-  tools.js     getTime / groupInfo / members / getOnlineUsers / history / thinking / react / sendImage（runPython 在 pyrunner.js）
+  tools.js     getTime / groupInfo / members / getOnlineUsers / user / history / thinking / react / sendImage / sendSticker / recall / mute / kick / review（runPython 在 pyrunner.js）
   pyrunner.js  Pyodide
   drivers.js   DemoDriver（本地模拟）
   format.js    KukeChat 消息格式化（Markdown 包裹）+ 平台安全模板识别
+  statesync.js 本地 ↔ 云端 state 合并/同步
+  github-sync.js GitHub 私密 Gist 状态同步（pull/push，自动建 Gist）
+  console.js   运行期控制台 HTTP/SSE 服务（+ console-ui.html 前端页面）
   chatglm/     内置 chatglm 客户端
 assets/        系统提示词.txt / tools.txt / 兜底回复.txt
 ```
 
 ```bash
-npm test   # 129/129：工具（getTime/members/user在线状态/getOnlineUsers/history/react/sendImage/前缀匹配/thinking 旋钮不吞正文）、
+npm test   # 169/169：工具（getTime/members/user在线状态/getOnlineUsers/history/react/sendImage/前缀匹配/thinking 旋钮不吞正文）、
            # Pyodide、GLM 首轮/后续轮语义、个人 vs 群聊、Kuke REST 鉴权/私聊判定/错误处理、日志脱敏、
            # Markdown 包裹、安全拦截兜底、<now/> 时间占位、<msg/> 拆泡、思考档位映射、
-           # 按钮交互(message.interaction)、限流冷却、限流降级（OpenAI 兼容备用通道/多模型接力/降级补记）等
+           # 按钮交互(message.interaction)、限流冷却、限流降级（OpenAI 兼容备用通道/多模型接力/降级补记）、
+           # 主模型选择（chatglm / qianwen-web 状态会话+落盘+切换保留会话）、Phase0 重连熔断/退避、
+           # Phase1 动态状态块/管理员门禁/系统事件分离、控制台与 state 同步、
+           # 出站 Markdown 图片转换/图片缓存/表情包/撤回 等
 ```
 
 ## 安全提示

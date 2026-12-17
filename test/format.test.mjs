@@ -125,3 +125,23 @@ test('清洗回归：不能把"查了一下成员名单是空的"删成"一下�
   // 但仍然要删掉"查了，"这种独立开头
   assert.equal(cleanOutgoingText('查了，这图有两层意思'), '这图有两层意思');
 });
+
+test('convertMarkdownTables：Kuke 不渲染表格 → 转纯文本行', async () => {
+  const { convertMarkdownTables, cleanOutgoingText } = await import('../src/format.js');
+  const md = [
+    'CCW 信息如下：',
+    '| 成员 | 昵称 | 粉丝 |',
+    '|---|---|---|',
+    '| 群主 | XiaoChen002Hao | 311 |',
+    '| 成员 | 酷可mc | 38740 |',
+  ].join('\n');
+  const out = convertMarkdownTables(md);
+  assert.ok(!out.includes('|---|'), '分隔行要删掉');
+  assert.ok(out.includes('【成员｜昵称｜粉丝】'), '首行做标题');
+  assert.ok(out.includes('群主｜XiaoChen002Hao｜311'));
+  assert.ok(out.includes('成员｜酷可mc｜38740'));
+  // cleanOutgoingText 整链路里也生效
+  assert.ok(cleanOutgoingText(md).includes('XiaoChen002Hao｜311'));
+  // 非表格文本不受影响
+  assert.equal(convertMarkdownTables('普通|竖线|不算表格吗？\n第二行'), '普通|竖线|不算表格吗？\n第二行');
+});

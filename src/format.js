@@ -46,8 +46,41 @@ function isWrapped(text) {
  *
  * 只做机械清理，不改写语义；markdown / quote / at 标签不受影响。
  */
+/**
+ * Markdown 表格 → 纯文本行。KukeChat 客户端的 <markdown> 白名单不渲染表格
+ * （真实事故：CCW 数据表格发出去是一屏 |---| 竖线），转成「首行做标题、
+ * 每行单元格用 ｜ 连接」的可读文本。
+ */
+export function convertMarkdownTables(text = '') {
+  const lines = String(text ?? '').replace(/\r\n/g, '\n').split('\n');
+  const out = [];
+  let i = 0;
+  const isTableRow = (l) => /^\s{0,3}\|.*\|/.test(l);
+  const isSeparator = (l) => /^\s{0,3}\|?[\s:|-]+\|?\s*$/.test(l) && /-/.test(l);
+  const splitRow = (l) => l.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
+  while (i < lines.length) {
+    if (!isTableRow(lines[i])) { out.push(lines[i]); i += 1; continue; }
+    // 收集整个表格块
+    const block = [];
+    while (i < lines.length && isTableRow(lines[i])) { block.push(lines[i]); i += 1; }
+    const rows = block.filter((l) => !isSeparator(l)).map(splitRow).filter((cells) => cells.some(Boolean));
+    if (!rows.length) continue;
+    const header = rows[0];
+    const body = rows.slice(1);
+    if (body.length) {
+      // 有表头：每行输出「表头1 值1 ｜ 表头2 值2 …」太啰嗦，直接输出「值1 ｜ 值2 …」，首行单独做标题
+      out.push(`【${header.join('｜')}】`);
+      for (const cells of body) out.push(cells.join('｜'));
+    } else {
+      out.push(header.join('｜'));
+    }
+  }
+  return out.join('\n');
+}
+
 export function cleanOutgoingText(text = '') {
   let s = String(text ?? '');
+  s = convertMarkdownTables(s);
 
   // 引用角标：【turn0search6】 / [turn0search6] / 【turn0ref3】 / 【citation:1】
   s = s.replace(/[【\[]\s*turn\s*\d*\s*(?:search|news|ref|source|web|cite|citation)\s*\d+\s*[】\]]/gi, '');

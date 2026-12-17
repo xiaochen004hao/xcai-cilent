@@ -26,6 +26,12 @@ function loadDotEnv() {
     const eq = line.indexOf('=');
     if (eq <= 0) continue;
     const key = line.slice(0, eq).trim();
+    // 单测环境（node --test）不把真实同步/云凭证/千问 token 注入进程：
+    // 否则测试里的 bot.attachDriver 会真跟 GitHub Gist 双向同步，把用例数据写进线上 state。
+    if (process.env.NODE_TEST_CONTEXT
+      && /^(XCAI_STATE_GH_|XCAI_STATE_SYNC_URL$|XCAI_STATE_SYNC_TOKEN$|XCAI_STATE_SYNC_INTERVAL_MS$|XCAI_QIANWEN_COOKIE$|XCAI_QIANWEN_XSRF_TOKEN$|XCAI_QIANWEN_USER_ID$|XCAI_QIANWEN_DEVICE_ID$|XCAI_QIANWEN_SESSION_FILE$|XCAI_YUANBAO_COOKIE$|XCAI_YUANBAO_HEADERS$|XCAI_YUANBAO_SESSION_FILE$|XCAI_FALLBACK_PROVIDER$|XCAI_MAIN_PROVIDER$)/.test(key)) {
+      continue;
+    }
     let value = line.slice(eq + 1).trim();
     // 去掉行内注释（引号内的 # 不动）
     if (!/^['"]/.test(value)) value = value.replace(/\s+#.*$/, '').trim();
@@ -46,6 +52,8 @@ const defaults = {
   chatglmRefreshToken: process.env.CHATGLM_REFRESH_TOKEN || '',
   chatglmCookieString: process.env.CHATGLM_COOKIE_STRING || '',
   model: process.env.XCAI_MODEL || 'glm-5.4',
+  // 主模型提供方：'chatglm'（GLM 网页协议）| 'qianwen-web'（千问国内版）| 'yuanbao-web'（元宝 DeepSeek 思考）
+  mainProvider: process.env.XCAI_MAIN_PROVIDER || 'chatglm',
   thinking: process.env.XCAI_THINKING || 'deep',   // fast | deep | max
   historyLimit: 50,          // 仅首轮注入的历史条数（之后由 GLM 会话维护）
   historyChars: 2500,        // 首轮历史的总字符上限，避免几百条刷屏把提示词冲淡
@@ -75,8 +83,50 @@ const defaults = {
     .split(',').map((s) => s.trim()).filter(Boolean),
   // 降级请求超时（毫秒）：太久不如早点转冷却流程
   fallbackTimeout: Number(process.env.XCAI_FALLBACK_TIMEOUT || 20000),
+  // 备用通道顺序：留空=自动（OpenAI 兼容优先，千问国内版排后面）；
+  // 可显式写 'openai' / 'qianwen-web' / 'openai,qianwen-web' / 'qianwen-web,openai'
+  fallbackProvider: process.env.XCAI_FALLBACK_PROVIDER || '',
+  // 千问国内版（www.qianwen.com，chat2.qianwen.com 接口）：SSO Cookie + XSRF 鉴权，Cookie 有效期以月计。
+  // 推荐用 `npm run qianwen:login` 从已登录的 Edge 导出到 <storageDir>/qianwen-session.json，启动自动加载。
+  qianwenBase: process.env.XCAI_QIANWEN_BASE || 'https://chat2.qianwen.com',
+  // 模型 code：tongyi-qwen38-flash-model = Qwen3.8-Flash（默认）；Qwen = Qwen-快速
+  qianwenModel: process.env.XCAI_QIANWEN_MODEL || 'tongyi-qwen38-flash-model',
+  // 机器人新建的千问对话统一放进这个分组（默认是已建好的「XCAI」分组，留空则放到未分组）
+  qianwenGroupId: process.env.XCAI_QIANWEN_GROUP_ID ?? 'df34e49afa234454a6a0b683d80fc53b',
+  qianwenTimeout: Number(process.env.XCAI_QIANWEN_TIMEOUT || 60000),
+  qianwenCookie: process.env.XCAI_QIANWEN_COOKIE || '',
+  qianwenXsrfToken: process.env.XCAI_QIANWEN_XSRF_TOKEN || '',
+  qianwenUserId: process.env.XCAI_QIANWEN_USER_ID || '',
+  qianwenDeviceId: process.env.XCAI_QIANWEN_DEVICE_ID || '',
+  qianwenSessionFile: process.env.XCAI_QIANWEN_SESSION_FILE || '',
+  // 腾讯元宝（yuanbao.tencent.com，DeepSeek 思考模式）：登录 Cookie + 浏览器 qimei SDK 生成的设备签名头。
+  // 推荐用 `npm run yuanbao:login` 从已登录 Edge 被动抓一次真实 /api/chat 请求头导出到 <storageDir>/yuanbao-session.json。
+  yuanbaoBase: process.env.XCAI_YUANBAO_BASE || 'https://yuanbao.tencent.com',
+  yuanbaoChatModelId: process.env.XCAI_YUANBAO_CHAT_MODEL_ID || 'deep_seek', // 只要 DeepSeek 思考模式
+  yuanbaoAgentId: process.env.XCAI_YUANBAO_AGENT_ID || 'naQivTmsDa',
+  yuanbaoProjectId: process.env.XCAI_YUANBAO_PROJECT_ID || '14203b7b22a140109814d4b1cdeb4552',
+  yuanbaoTimeout: Number(process.env.XCAI_YUANBAO_TIMEOUT || 90000),
+  yuanbaoCookie: process.env.XCAI_YUANBAO_COOKIE || '',
+  yuanbaoHeaders: process.env.XCAI_YUANBAO_HEADERS || '',
+  yuanbaoSessionFile: process.env.XCAI_YUANBAO_SESSION_FILE || '',
   // Vercel 轮询端点的保护 Key（可选）：配了以后 /api/poll 必须带 ?key= 或 x-poll-key 头
   pollKey: process.env.XCAI_POLL_KEY || '',
+
+  // 运行期控制台（本地 Web 面板：模拟群聊/配置/日志/接管消息）。默认关闭；配端口或 XCAI_CONSOLE=1 开启。
+  consolePort: Number(process.env.XCAI_CONSOLE_PORT || (process.env.XCAI_CONSOLE === '1' ? 7788 : 0)),
+  consoleHost: process.env.XCAI_CONSOLE_HOST || '127.0.0.1',
+  // 控制台登录密码；留空则启动时随机生成并打印在日志里（不会落盘）
+  consolePassword: process.env.XCAI_CONSOLE_PASSWORD || '',
+  // 本地与云端（Render）state 同步：云端 XCAI_STATE_SYNC_URL 指向本机控制台（或任意实现了同步端点的地址）
+  stateSyncUrl: process.env.XCAI_STATE_SYNC_URL || '',
+  stateSyncToken: process.env.XCAI_STATE_SYNC_TOKEN || '',
+  stateSyncIntervalMs: Number(process.env.XCAI_STATE_SYNC_INTERVAL_MS || 60000),
+  // GitHub 私密 Gist 同步（不想暴露本机 7788 时用这个）：token 只要 gist 读写权限；
+  // gist id 可留空（首次推送自动创建并回传，日志/本地文件里能看到，云端需填同一个 id）
+  stateGhToken: process.env.XCAI_STATE_GH_TOKEN || '',
+  stateGhGist: process.env.XCAI_STATE_GH_GIST || '',
+  stateGhFile: process.env.XCAI_STATE_GH_FILE || 'xcai-state.json',
+  stateGhApi: process.env.XCAI_STATE_GH_API || 'https://api.github.com',
 
   // 联网搜索：**GLM 自带联网**（meta_data.is_networking=true）。
   // 2026-12-12 实测：开启后问当天新闻能返回带来源链接的实时内容，帧里出现 tool_calls/tool_result；
@@ -91,9 +141,19 @@ const defaults = {
   botKey: process.env.XCAI_BOT_KEY || process.env.KUKE_BOT_KEY || '',
   kukeApiBase: process.env.XCAI_KUKE_API_BASE || 'https://chat-api.kuke.ink/api/v1',
   kukeWsUrl: process.env.XCAI_KUKE_WS_URL || 'wss://chat-api.kuke.ink/bot/ws',
+  // 可选：KukeChat 用户访问令牌（动态广场 / GameJam 组队 / 用户 CCW 详情等社区接口需要；Bot Key 访问不了）
+  kukeUserToken: process.env.XCAI_KUKE_USER_TOKEN || '',
+  kukeUsername: process.env.XCAI_KUKE_USERNAME || '',
+  kukePassword: process.env.XCAI_KUKE_PASSWORD || '',
   logLevel: process.env.XCAI_LOG_LEVEL || 'info',
   // chatglm 限流（429/10061）后的冷却：期间不再打接口，先把消息攒着，冷却结束一起补回
   rateLimitCooldownMs: Number(process.env.XCAI_RATE_LIMIT_COOLDOWN_MS || 60000),
+  // 限流指数退避封顶（默认 30 分钟；实测 GLM 限流常持续 ~1 小时）
+  rateLimitMaxCooldownMs: Number(process.env.XCAI_RATE_LIMIT_MAX_COOLDOWN_MS || 1800000),
+  // WS 重连熔断：连续失败上限 / 退避封顶 / 熔断后探活间隔
+  kukeMaxReconnectAttempts: Number(process.env.XCAI_KUKE_MAX_RECONNECT || 6),
+  kukeReconnectMaxDelayMs: Number(process.env.XCAI_KUKE_RECONNECT_MAX_DELAY_MS || 300000),
+  kukeProbeIntervalMs: Number(process.env.XCAI_KUKE_PROBE_INTERVAL_MS || 900000),
   // 一次回复拆成多条气泡时，气泡之间的间隔（ms）。0 = 立刻连发。
   // 稍微停一下更像真人打字，也不容易触发平台风控。
   multiMsgDelayMs: Number(process.env.XCAI_MULTI_MSG_DELAY_MS || 300),
@@ -144,15 +204,23 @@ export function loadConfig(overrides = {}) {
     CHATGLM_REFRESH_TOKEN: 'chatglmRefreshToken',
     CHATGLM_COOKIE_STRING: 'chatglmCookieString',
     XCAI_MODEL: 'model',
+    XCAI_MAIN_PROVIDER: 'mainProvider',
     XCAI_THINKING: 'thinking',
     XCAI_CHAT_DRIVER: 'chatDriver',
     XCAI_BOT_KEY: 'botKey',
     KUKE_BOT_KEY: 'botKey',
     XCAI_KUKE_API_BASE: 'kukeApiBase',
     XCAI_KUKE_WS_URL: 'kukeWsUrl',
+    XCAI_KUKE_USER_TOKEN: 'kukeUserToken',
+    XCAI_KUKE_USERNAME: 'kukeUsername',
+    XCAI_KUKE_PASSWORD: 'kukePassword',
     XCAI_LOG_LEVEL: 'logLevel',
     XCAI_BATCH_MS: 'batchMs',
     XCAI_RATE_LIMIT_COOLDOWN_MS: 'rateLimitCooldownMs',
+    XCAI_RATE_LIMIT_MAX_COOLDOWN_MS: 'rateLimitMaxCooldownMs',
+    XCAI_KUKE_MAX_RECONNECT: 'kukeMaxReconnectAttempts',
+    XCAI_KUKE_RECONNECT_MAX_DELAY_MS: 'kukeReconnectMaxDelayMs',
+    XCAI_KUKE_PROBE_INTERVAL_MS: 'kukeProbeIntervalMs',
     XCAI_MULTI_MSG_DELAY_MS: 'multiMsgDelayMs',
     XCAI_ALLOW_DONE: 'allowModelDone',
     XCAI_NETWORKING: 'isNetworking',
@@ -166,7 +234,35 @@ export function loadConfig(overrides = {}) {
     XCAI_FALLBACK_KEY: 'fallbackKey',
     XCAI_FALLBACK_MODELS: 'fallbackModels',
     XCAI_FALLBACK_TIMEOUT: 'fallbackTimeout',
+    XCAI_FALLBACK_PROVIDER: 'fallbackProvider',
+    XCAI_QIANWEN_BASE: 'qianwenBase',
+    XCAI_QIANWEN_MODEL: 'qianwenModel',
+    XCAI_QIANWEN_GROUP_ID: 'qianwenGroupId',
+    XCAI_QIANWEN_TIMEOUT: 'qianwenTimeout',
+    XCAI_QIANWEN_COOKIE: 'qianwenCookie',
+    XCAI_QIANWEN_XSRF_TOKEN: 'qianwenXsrfToken',
+    XCAI_QIANWEN_USER_ID: 'qianwenUserId',
+    XCAI_QIANWEN_DEVICE_ID: 'qianwenDeviceId',
+    XCAI_QIANWEN_SESSION_FILE: 'qianwenSessionFile',
+    XCAI_YUANBAO_BASE: 'yuanbaoBase',
+    XCAI_YUANBAO_CHAT_MODEL_ID: 'yuanbaoChatModelId',
+    XCAI_YUANBAO_AGENT_ID: 'yuanbaoAgentId',
+    XCAI_YUANBAO_PROJECT_ID: 'yuanbaoProjectId',
+    XCAI_YUANBAO_TIMEOUT: 'yuanbaoTimeout',
+    XCAI_YUANBAO_COOKIE: 'yuanbaoCookie',
+    XCAI_YUANBAO_HEADERS: 'yuanbaoHeaders',
+    XCAI_YUANBAO_SESSION_FILE: 'yuanbaoSessionFile',
     XCAI_POLL_KEY: 'pollKey',
+    XCAI_CONSOLE_PORT: 'consolePort',
+    XCAI_CONSOLE_HOST: 'consoleHost',
+    XCAI_CONSOLE_PASSWORD: 'consolePassword',
+    XCAI_STATE_SYNC_URL: 'stateSyncUrl',
+    XCAI_STATE_SYNC_TOKEN: 'stateSyncToken',
+    XCAI_STATE_SYNC_INTERVAL_MS: 'stateSyncIntervalMs',
+    XCAI_STATE_GH_TOKEN: 'stateGhToken',
+    XCAI_STATE_GH_GIST: 'stateGhGist',
+    XCAI_STATE_GH_FILE: 'stateGhFile',
+    XCAI_STATE_GH_API: 'stateGhApi',
   };
   for (const [k, v] of Object.entries(map)) {
     if (process.env[k]) env[v] = process.env[k];
@@ -186,13 +282,65 @@ export function loadConfig(overrides = {}) {
       catch (e) { console.warn(`[config] ${envKey} 不是合法 JSON，忽略（${e.message}）`); }
     }
   }
+  // 千问国内版会话文件：默认 <storageDir>/qianwen-session.json（{cookie,xsrfToken,userId,deviceId}）；单测环境跳过
+  if (!merged.qianwenSessionFile) {
+    merged.qianwenSessionFile = path.join(merged.storageDir || path.join(ROOT, '.state'), 'qianwen-session.json');
+  } else if (!path.isAbsolute(String(merged.qianwenSessionFile))) {
+    merged.qianwenSessionFile = path.resolve(ROOT, String(merged.qianwenSessionFile));
+  }
+  if (!process.env.NODE_TEST_CONTEXT && existsSync(merged.qianwenSessionFile)) {
+    try {
+      const saved = JSON.parse(readFileSync(merged.qianwenSessionFile, 'utf8')) || {};
+      for (const [from, to] of [['cookie', 'qianwenCookie'], ['xsrfToken', 'qianwenXsrfToken'], ['userId', 'qianwenUserId'], ['deviceId', 'qianwenDeviceId']]) {
+        if (!merged[to] && saved[from]) merged[to] = String(saved[from]);
+      }
+    } catch { /* 读不到就算了 */ }
+  }
+  merged.qianwenCookie = String(merged.qianwenCookie || '').trim();
+  merged.qianwenXsrfToken = String(merged.qianwenXsrfToken || '').trim();
+  merged.qianwenUserId = String(merged.qianwenUserId || '').trim();
+  merged.qianwenDeviceId = String(merged.qianwenDeviceId || '').trim();
+  merged.qianwenGroupId = String(merged.qianwenGroupId ?? '').trim();
+  if (!merged.qianwenDeviceId && merged.qianwenCookie) {
+    const m = merged.qianwenCookie.match(/(?:^|;\s*)b-user-id=([^;\s]+)/);
+    if (m) merged.qianwenDeviceId = m[1];
+  }
+  if (!merged.qianwenXsrfToken && merged.qianwenCookie) {
+    const m = merged.qianwenCookie.match(/(?:^|;\s*)XSRF-TOKEN=([^;\s]+)/);
+    if (m) merged.qianwenXsrfToken = m[1];
+  }
+  // 元宝会话文件：默认 <storageDir>/yuanbao-session.json（{cookie,headers,agentId,projectId}）；单测环境跳过
+  if (!merged.yuanbaoSessionFile) {
+    merged.yuanbaoSessionFile = path.join(merged.storageDir || path.join(ROOT, '.state'), 'yuanbao-session.json');
+  } else if (!path.isAbsolute(String(merged.yuanbaoSessionFile))) {
+    merged.yuanbaoSessionFile = path.resolve(ROOT, String(merged.yuanbaoSessionFile));
+  }
+  if (!process.env.NODE_TEST_CONTEXT && existsSync(merged.yuanbaoSessionFile)) {
+    try {
+      const saved = JSON.parse(readFileSync(merged.yuanbaoSessionFile, 'utf8')) || {};
+      if (!merged.yuanbaoCookie && saved.cookie) merged.yuanbaoCookie = String(saved.cookie);
+      if (!merged.yuanbaoHeaders && saved.headers) {
+        merged.yuanbaoHeaders = typeof saved.headers === 'string' ? saved.headers : JSON.stringify(saved.headers);
+      }
+      if (saved.agentId && !process.env.XCAI_YUANBAO_AGENT_ID) merged.yuanbaoAgentId = String(saved.agentId);
+      if (saved.projectId && !process.env.XCAI_YUANBAO_PROJECT_ID) merged.yuanbaoProjectId = String(saved.projectId);
+    } catch { /* 读不到就算了 */ }
+  }
+  // yuanbaoHeaders 支持 JSON 字符串或对象
+  if (typeof merged.yuanbaoHeaders === 'string' && merged.yuanbaoHeaders.trim()) {
+    try { merged.yuanbaoHeaders = JSON.parse(merged.yuanbaoHeaders); }
+    catch { merged.yuanbaoHeaders = {}; }
+  }
+  if (!merged.yuanbaoHeaders || typeof merged.yuanbaoHeaders !== 'object') merged.yuanbaoHeaders = {};
+  merged.yuanbaoCookie = String(merged.yuanbaoCookie || '').trim();
+
   // 状态文件：显式给了就用给的，否则按当前环境变量算（便于测试/容器挂载）
   if (!merged.stateFile) {
     merged.stateFile = path.join(process.env.XCAI_STATE_DIR || path.join(ROOT, '.state'), 'state.json');
   }
 
   // 环境变量都是字符串，这里统一把数值/布尔字段转成正确类型
-  for (const key of ['historyLimit', 'historyChars', 'maxToolRounds', 'echoLimit', 'echoWindowMs', 'guardCooldownMs', 'batchMs', 'rateLimitCooldownMs', 'multiMsgDelayMs']) {
+  for (const key of ['historyLimit', 'historyChars', 'maxToolRounds', 'echoLimit', 'echoWindowMs', 'guardCooldownMs', 'batchMs', 'rateLimitCooldownMs', 'rateLimitMaxCooldownMs', 'kukeMaxReconnectAttempts', 'kukeReconnectMaxDelayMs', 'kukeProbeIntervalMs', 'multiMsgDelayMs', 'consolePort', 'stateSyncIntervalMs', 'fallbackTimeout', 'qianwenTimeout', 'yuanbaoTimeout']) {
     if (merged[key] !== undefined) {
       const n = Number(merged[key]);
       if (Number.isFinite(n)) merged[key] = n;

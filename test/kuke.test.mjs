@@ -173,3 +173,70 @@ test('客户端证明头：公开请求带 x-kuke-proof，算法与 request_guar
   assert.deepEqual(body.metadata, { share_card: card });
   assert.equal(body.message, '来看看');
 });
+
+test('KukeDriver：社区接口客户端证明头与用户令牌', async () => {
+  let captured;
+  const fetchImpl = async (url, init = {}) => {
+    captured = { url, headers: init.headers };
+    return new Response(JSON.stringify([{ id: 7, nickname: '找搭子' }]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+  const d = new KukeDriver({ botKey: 'K', userToken: 'USERJWT', fetchImpl, log: () => {} });
+  const out = await d.communityApi('GET', '/teamup/profiles', { query: { scope: 'square', search: 'unity' } });
+  assert.equal(out[0].id, 7);
+  const u = new URL(captured.url);
+  assert.equal(u.pathname, '/api/v1/teamup/profiles');
+  assert.equal(u.searchParams.get('search'), 'unity');
+  assert.equal(captured.headers.Authorization, 'Bearer USERJWT');
+  assert.match(captured.headers['X-Kuke-Client'], /^kukechat-/);
+  assert.match(captured.headers['X-Kuke-Nonce'], /^[0-9a-f]{24}$/);
+  const { createHash } = await import('node:crypto');
+  const expected = createHash('sha256')
+    .update(`GET|/teamup/profiles|${captured.headers['X-Kuke-Timestamp']}|${captured.headers['X-Kuke-Nonce']}|KukeChat`)
+    .digest('hex');
+  assert.equal(captured.headers['X-Kuke-Proof'], expected);
+
+  const noToken = new KukeDriver({ botKey: 'K', fetchImpl, log: () => {} });
+  await assert.rejects(() => noToken.communityApi('GET', '/posts/feed'), /XCAI_KUKE_USER_TOKEN/);
+});
+
+test('KukeDriver：群文件列表（Bot API，支持关键字）', async () => {
+  let captured;
+  const fetchImpl = async (url, init = {}) => {
+    captured = new URL(url);
+    return new Response(JSON.stringify([{ id: 3, name: '素材.zip', size: 1024 }]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+  const d = new KukeDriver({ botKey: 'K', fetchImpl, log: () => {} });
+  const list = await d.listGroupFiles(1474, { q: '素材', limit: 5 });
+  assert.equal(list[0].name, '素材.zip');
+  assert.equal(captured.pathname, '/api/v1/bot-api/conversations/1474/files');
+  assert.equal(captured.searchParams.get('q'), '素材');
+  assert.equal(captured.searchParams.get('limit'), '5');
+});
+
+test('connect() 前先关掉仍存活的旧 WebSocket（防双连接重复处理消息）', () => {
+  const makeWs = () => {
+    const listeners = {};
+    const ws = {
+      readyState: 1,
+      closed: false,
+      on(type, fn) { (listeners[type] ||= []).push(fn); },
+      removeAllListeners() { for (const k of Object.keys(listeners)) delete listeners[k]; },
+      close() { ws.closed = true; },
+      _emit(type, ...args) { (listeners[type] || []).forEach((fn) => fn(...args)); },
+    };
+    return ws;
+  };
+  const logs = [];
+  const d = new KukeDriver({ botKey: 'K', log: (lvl, msg) => logs.push(`${lvl} ${msg}`) });
+  const old = makeWs();
+  d.ws = old; // 模拟探活恢复时旧连接还活着
+  let created = null;
+  d._createSocket = () => { created = makeWs(); created.readyState = 0; return created; };
+  d.connect();
+  assert.equal(old.closed, true, '旧 socket 必须先关闭');
+  assert.equal(created, d.ws, '新 socket 接管');
+  assert.ok(logs.some((l) => l.includes('旧 WebSocket 仍存活')), '要有明确告警日志');
+  // 旧连接挂掉的事件不能再触发重连逻辑
+  old._emit('message', '{"type":"message.created","data":{"id":1,"conversation_id":1}}');
+  d.close();
+});

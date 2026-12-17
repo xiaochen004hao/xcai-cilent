@@ -98,6 +98,7 @@ test('限流降级：主模型 429 → 备用通道顶一轮，回复正常发�
     fetchImpl: createRateLimitedGLMFetch(),
     logLevel: 'quiet', batchMs: 0,
     fallbackBase: 'https://api.deepseek.com', fallbackKey: 'DSKEY', fallbackModels: ['deepseek-chat'],
+    fallbackProvider: 'openai',
   });
   bot.fallback._fetch = bgFetch;
 
@@ -131,6 +132,7 @@ test('限流降级：降级也失败 → 抛回原错误，走冷却流程（消
     fetchImpl: createRateLimitedGLMFetch(),
     logLevel: 'quiet', batchMs: 0, rateLimitCooldownMs: 50,
     fallbackBase: 'https://api.deepseek.com', fallbackKey: 'DSKEY',
+    fallbackProvider: 'openai',
   });
   // 降级通道自己也在限流
   bot.fallback._fetch = async () => json({ message: 'rate limited' }, 429);
@@ -160,6 +162,7 @@ test('降级补记：恢复后的下一轮上下文带 <降级补记>，且只�
     stateFile: 'test/.state/bot-fallback-3.json',
     fetchImpl, logLevel: 'quiet', batchMs: 0,
     fallbackBase: 'https://api.deepseek.com', fallbackKey: 'DSKEY',
+    fallbackProvider: 'openai',
   });
   bot.fallback._fetch = async () => json({ choices: [{ message: { role: 'assistant', content: '备用答的' } }] });
 
@@ -224,6 +227,7 @@ test('降级特别指令：主轮强制回应（不输出 SILENCE），回声轮
     stateFile: 'test/.state/bot-fallback-4.json',
     fetchImpl, logLevel: 'quiet', batchMs: 0,
     fallbackBase: 'https://api.deepseek.com', fallbackKey: 'DSKEY',
+    fallbackProvider: 'openai',
   });
   bot.fallback._fetch = async () => json({ choices: [{ message: { role: 'assistant', content: '（备用模型回复）在呢' } }] });
   const driver = new DemoDriver();

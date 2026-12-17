@@ -387,3 +387,55 @@ test('真人消息的空回复仍然兜底（两种情况不能混）', async ()
   const { sent } = await runScripted(['', '这我整不了，换个话题吧']);
   assert.deepEqual(sent, ['这我整不了，换个话题吧']);
 });
+
+test('同一 message.created 重复投递只处理一次（防 WS 双连接/服务端重推）', async () => {
+  const { fetchImpl, streams } = createFakeGLMFetch();
+  const bot = new XCAIBot({
+    chatglmRefreshToken: 'REFRESH-1', model: 'glm-5.4', thinking: 'fast',
+    persistCredentials: false, storageDir: 'test/.state', fetchImpl, logLevel: 'quiet',
+  });
+  const driver = new DemoDriver();
+  driver.sendMessage = async () => {};
+  await bot.attachDriver(driver);
+  const evt = { id: 'dup-1', conversation_id: 'group-dup', sender_display_name: '小明', content: '@XCAI 在吗' };
+  await bot.handleEvent('message.created', evt);
+  await bot.handleEvent('message.created', evt); // 60s 内重复投递
+  assert.equal(streams.length, 2, '重复事件不触发新一轮提交（首条真人 1 + 回声 1）');
+});
+
+test('回声轮复读自己 → 拦住不发（真实事故：同句+同图刷两遍）', async () => {
+  // 自定义 fake：第 1 轮（真人）和第 2 轮（回声）都返回同一句话
+  const streams = [];
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(url);
+    const res = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { 'Content-Type': 'application/json' } });
+    if (u.pathname.includes('/user/refresh')) {
+      return res({ status: 0, result: { user_id: 'u1', access_token: 'A', refresh_token: 'R', is_guest: false } });
+    }
+    if (u.pathname.includes('/assistant/stream')) {
+      streams.push(JSON.parse(init.body));
+      const reply = '画师常画成蓝紫色长发，穿蓝白衣裙。';
+      const convId = JSON.parse(init.body).conversation_id || 'conv-x';
+      const enc = new TextEncoder();
+      const frames = [
+        { status: 'init', conversation_id: convId, parts: [{ id: 'h1', status: 'init', content: [{ type: 'text', text: reply }] }] },
+        { id: 'h1', status: 'finish', conversation_id: convId, parts: [{ id: 'h1', status: 'finish', content: [{ type: 'text', text: reply }] }] },
+      ];
+      const bodyStream = new ReadableStream({ start(c) { for (const f of frames) c.enqueue(enc.encode('data: ' + JSON.stringify(f) + '\n')); c.close(); } });
+      return new Response(bodyStream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    return res({ status: 0, result: {} });
+  };
+  const bot = new XCAIBot({
+    chatglmRefreshToken: 'REFRESH-1', model: 'glm-5.4', thinking: 'fast',
+    persistCredentials: false, storageDir: 'test/.state', fetchImpl, logLevel: 'quiet',
+  });
+  const driver = new DemoDriver();
+  const sent = [];
+  driver.sendMessage = async (cid, content) => { sent.push(content); };
+  await bot.attachDriver(driver);
+  await bot.handleEvent('message.created', {
+    id: 'd1', conversation_id: 'group-dup2', sender_display_name: '小明', content: '@XCAI 介绍一下',
+  });
+  assert.equal(sent.filter((t) => t.includes('蓝紫色长发')).length, 1, '同一句话只能发出一次');
+});

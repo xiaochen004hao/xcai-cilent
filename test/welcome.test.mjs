@@ -92,7 +92,10 @@ test('saveState 不能冲掉其它群已保存的 GLM 会话 id', async () => {
     sessions: { '2248': { glmConversationId: 'glm-keep', thinking: 'deep', promptHash: 'x' } },
   }), 'utf8');
 
-  const bot = quiet(new XCAIBot({ chatDriver: 'demo', botKey: 'B', stateFile: file }));
+  const bot = quiet(new XCAIBot({
+    chatDriver: 'demo', botKey: 'B', stateFile: file,
+    stateGhToken: '', stateSyncUrl: '', stateSyncToken: '',
+  }));
   await bot.attachDriver({ onEvent() {}, sendMessage: async () => {} });
   await bot._sendWelcome('dm-9'); // 触发一次 saveState
 

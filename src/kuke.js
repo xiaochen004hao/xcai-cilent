@@ -1,6 +1,6 @@
 import WebSocket from 'ws';
 import { readFile } from 'node:fs/promises';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { maskSecret, preview } from './logger.js';
 import { formatKukeMessage } from './format.js';
@@ -30,15 +30,25 @@ async function readUpload(file) {
 export class KukeDriver {
   constructor({
     botKey,
+    userToken = '',
+    kukeUsername = '',
+    kukePassword = '',
     apiBase = 'https://chat-api.kuke.ink/api/v1',
     wsUrl = 'wss://chat-api.kuke.ink/bot/ws',
     log = () => {},
     reconnectDelay = 3000,
+    maxReconnectAttempts = 6,    // 连续失败这么多次后熔断，不再无限重连
+    maxReconnectDelay = 300000,  // 退避上限 5 分钟
+    probeInterval = 900000,      // 熔断后每 15 分钟探活一次（GET /bot-api/me）
     pingInterval = 25000,
     fetchImpl,
+    createSocket,
   } = {}) {
     if (!botKey) throw new Error('KukeDriver 需要机器人 Key（XCAI_BOT_KEY / botKey）');
     this.botKey = botKey;
+    this.userToken = String(userToken || '').trim();
+    this.kukeUsername = String(kukeUsername || '').trim();
+    this.kukePassword = String(kukePassword || '').trim();
     this.apiBase = apiBase.replace(/\/$/, '');
     this.wsUrl = wsUrl;
     // log 可以是 logger 对象（info/warn/error/debug）或函数；统一适配
@@ -48,15 +58,24 @@ export class KukeDriver {
       this.log = typeof log === 'function' ? (level, ...a) => log(...a) : () => {};
     }
     this.reconnectDelay = reconnectDelay;
+    this.maxReconnectAttempts = Math.max(1, Number(maxReconnectAttempts) || 6);
+    this.maxReconnectDelay = Math.max(this.reconnectDelay, Number(maxReconnectDelay) || 300000);
+    this.probeInterval = Math.max(10, Number(probeInterval) || 900000);
     this.pingInterval = pingInterval;
     this._fetch = fetchImpl || globalThis.fetch;
+    this._createSocket = createSocket || ((url) => new WebSocket(url));
     this._handler = null;
     this.ws = null;
     this.botUserId = null;
     this._pingTimer = null;
     this._closed = false;
     this._reconnectTimer = null;
-    this._reconnects = 0;
+    this._reconnects = 0;        // 连续重连失败次数（open 时清零）
+    this.halted = false;         // 熔断：Key 可能失效，已停止重连，只保留低频探活
+    this._haltReason = '';
+    this._authDead = false;      // REST 已确认 401（Key 无效）
+    this._authReason = '';
+    this._probeTimer = null;
     this._convCache = new Map(); // cid -> { isGroup, title }
   }
 
@@ -100,10 +119,121 @@ export class KukeDriver {
         : res.status === 403 ? '（机器人被停用/禁言/权限不足）'
         : res.status === 404 ? '（会话/消息/用户不存在）'
         : res.status === 422 ? '（参数不合法）' : '';
+      // Key 失效不是网络抖动：标记按永久故障处理（WS 重连也熔断，不再无限撞）
+      if (res.status === 401) this._noteAuthFailure(`HTTP 401 ${detail}`);
       throw new Error(`KukeChat API ${method} ${path} -> ${res.status} ${detail}${hint}`);
     }
     if (!text.trim()) return null;
     try { return JSON.parse(text); } catch { return text; }
+  }
+
+  /**
+   * 用户名密码登录（持久令牌）：POST /auth/login，返回 access_token 并就地生效。
+   * 令牌 JWT 约 7 天过期——重启自动重新登录，401 时也会自动重登一次，无需人工换 token。
+   */
+  async login() {
+    if (!this.kukeUsername || !this.kukePassword) {
+      throw new Error('未配置 XCAI_KUKE_USERNAME / XCAI_KUKE_PASSWORD，无法自动登录');
+    }
+    const pathname = '/auth/login';
+    const ts = String(Date.now());
+    const nonce = randomBytes(12).toString('hex');
+    const proof = createHash('sha256')
+      .update(`POST|${pathname}|${ts}|${nonce}|KukeChat`)
+      .digest('hex');
+    const res = await this._fetch(`${this.apiBase}${pathname}`, {
+      method: 'POST',
+      headers: {
+        'X-Kuke-Client': 'kukechat-bot/xcai',
+        'X-Kuke-Timestamp': ts,
+        'X-Kuke-Nonce': nonce,
+        'X-Kuke-Proof': proof,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ username: this.kukeUsername, password: this.kukePassword, remember_me: true }),
+      signal: AbortSignal.timeout(20000),
+    });
+    const text = await res.text();
+    if (!res.ok) {
+      throw new Error(`KukeChat 登录失败 HTTP ${res.status}：${text.slice(0, 160)}`);
+    }
+    let j;
+    try { j = JSON.parse(text); } catch { throw new Error(`KukeChat 登录响应不是 JSON：${text.slice(0, 120)}`); }
+    const token = j.access_token || j.token || j.data?.access_token;
+    if (!token) throw new Error('KukeChat 登录成功但没拿到 access_token');
+    this.userToken = token;
+    this.log('info', `KukeChat 用户登录成功（${this.kukeUsername}），社区接口令牌已更新（约 7 天有效，重启/401 自动重登）`);
+    return token;
+  }
+
+  /**
+   * 社区接口（动态广场 /posts、GameJam 组队 /teamup、用户公开资料 /users、群表情 /emojis 等）。
+   * 这些路由要「用户 Bearer Token + 客户端证明头」，Bot Key 无权访问；
+   * 令牌优先用账号密码自动登录（XCAI_KUKE_USERNAME / XCAI_KUKE_PASSWORD），
+   * 也兼容 XCAI_KUKE_USER_TOKEN 手动配置；401 时自动重登一次再试。
+   * **只读保证**：非 GET 请求一律拒绝——这些工具只获取信息，绝不拿账户做写操作。
+   */
+  async communityApi(method, apiPath, { query, body } = {}) {
+    if (String(method).toUpperCase() !== 'GET') {
+      throw new Error('communityApi 只允许 GET（只读保护：不拿你的账户做发帖/申请/打赏等写操作）');
+    }
+    if (!this.userToken && (this.kukeUsername || this.kukePassword)) {
+      await this.login().catch((e) => this.log('warn', `自动登录失败：${e.message}`));
+    }
+    if (!this.userToken) throw new Error('未配置 KukeChat 用户令牌（配 XCAI_KUKE_USERNAME/XCAI_KUKE_PASSWORD 自动登录，或 XCAI_KUKE_USER_TOKEN 手动令牌）');
+    const pathname = String(apiPath || '').startsWith('/') ? String(apiPath) : `/${apiPath}`;
+    let url = `${this.apiBase}${pathname}`;
+    if (query && Object.keys(query).length) {
+      const qs = new URLSearchParams(Object.entries(query).filter(([, v]) => v !== undefined && v !== null && v !== ''));
+      url += `?${qs.toString()}`;
+    }
+    const buildHeaders = () => {
+      const ts = String(Date.now());
+      const nonce = randomBytes(12).toString('hex');
+      const proof = createHash('sha256')
+        .update(`GET|${pathname}|${ts}|${nonce}|KukeChat`)
+        .digest('hex');
+      return {
+        Authorization: `Bearer ${this.userToken}`,
+        'X-Kuke-Client': 'kukechat-bot/xcai',
+        'X-Kuke-Timestamp': ts,
+        'X-Kuke-Nonce': nonce,
+        'X-Kuke-Proof': proof,
+      };
+    };
+    let res;
+    try {
+      res = await this._fetch(url, {
+        method: 'GET', headers: buildHeaders(),
+        signal: AbortSignal.timeout(20000),
+      });
+    } catch (e) {
+      throw new Error(`KukeChat 社区接口 GET ${pathname} 网络错误: ${e.message}`);
+    }
+    // 令牌过期 → 自动重登一次再试（有账号密码时）
+    if (res.status === 401 && this.kukeUsername && this.kukePassword) {
+      this.log('warn', '社区接口 401，用户令牌疑似过期，自动重新登录…');
+      await this.login();
+      res = await this._fetch(url, {
+        method: 'GET', headers: buildHeaders(),
+        signal: AbortSignal.timeout(20000),
+      });
+    }
+    const text = await res.text();
+    if (!res.ok) {
+      let detail = text.slice(0, 200);
+      try { const j = JSON.parse(text); detail = j.detail || j.message || j.error || detail; } catch {}
+      throw new Error(`KukeChat 社区接口 GET ${pathname} -> ${res.status} ${detail}`);
+    }
+    if (!text.trim()) return null;
+    try { return JSON.parse(text); } catch { return text; }
+  }
+
+  /** 当前群文件列表（Bot API，支持文件名搜索/按上传者筛选） */
+  async listGroupFiles(conversationId, { q = '', uploaderId, limit = 20, offset = 0, folderId } = {}) {
+    return this.api('GET', `/bot-api/conversations/${encodeURIComponent(conversationId)}/files`, {
+      query: { q, uploader_id: uploaderId, limit, offset, folder_id: folderId },
+    });
   }
 
   /**
@@ -344,9 +474,23 @@ export class KukeDriver {
    * 所以外站直链必须先下载→走 bot 上传接口，这就是给模型用的"发网络图片"通道。
    */
   async sendImageFromUrl(conversationId, url) {
+    const uploaded = await this._uploadImageFromUrl(url);
+    return this.sendMessage(conversationId, uploaded, { type: 'image' });
+  }
+
+  /**
+   * 网络图片 URL → 下载到内存 → 走 bot 上传接口换本站 url（带缓存，同一 URL 30 分钟内复用）。
+   * 全程 Buffer，不落临时文件（无清理负担）。服务端要求消息里的图片必须是本站上传的 url。
+   */
+  async _uploadImageFromUrl(url) {
+    const key = String(url || '').trim();
+    if (!/^https?:\/\//i.test(key)) throw new Error('图片必须是以 http(s) 开头的直链');
+    if (!this._imageCache) this._imageCache = new Map();
+    const hit = this._imageCache.get(key);
+    if (hit && Date.now() - hit.at < 30 * 60 * 1000) return hit.url;
     let res;
     try {
-      res = await fetch(url, { signal: AbortSignal.timeout(15000), redirect: 'follow' });
+      res = await this._fetch(key, { signal: AbortSignal.timeout(15000), redirect: 'follow' });
     } catch (e) {
       throw new Error(`下载图片失败: ${e.message}`);
     }
@@ -356,7 +500,22 @@ export class KukeDriver {
     const buf = Buffer.from(await res.arrayBuffer());
     if (buf.length > 8 * 1024 * 1024) throw new Error('图片超过 8MB 上限');
     const ext = (type.split('/')[1] || 'png').split(';')[0].replace('jpeg', 'jpg');
-    return this.sendImage(conversationId, { buffer: buf, filename: `image.${ext}` });
+    const up = await this.upload('image', { buffer: buf, filename: `image.${ext}` });
+    const uploaded = up?.url || up?.file?.url;
+    if (!uploaded) throw new Error('上传图片未返回 url');
+    this._imageCache.set(key, { url: uploaded, at: Date.now() });
+    if (this._imageCache.size > 60) {
+      // 简单淘汰最旧一条
+      const oldest = this._imageCache.keys().next().value;
+      this._imageCache.delete(oldest);
+    }
+    return uploaded;
+  }
+
+  /** 下载网络图片作为「表情包」发出（<sticker src> 元素，客户端按表情包渲染） */
+  async sendStickerFromUrl(conversationId, url) {
+    const uploaded = await this._uploadImageFromUrl(url);
+    return this.sendMessage(conversationId, `<sticker src="${uploaded}"/>`, { raw: true });
   }
 
   /**
@@ -558,18 +717,41 @@ export class KukeDriver {
   }
 
   // ---------------------------------------------------------------- WebSocket
-  /** 建立长连接；断线自动重连；定期文本 ping */
+  /** 建立长连接；断线按指数退避重连，超过次数上限熔断并转低频探活 */
   connect() {
     this._closed = false;
+    if (this.halted) {
+      this.log('warn', `重连已熔断（${this._haltReason || '?'}），跳过 connect()；等探活成功或重启后再连`);
+      return;
+    }
+    // 防双连接：探活恢复/手动重连时旧 socket 可能还活着（服务端继续推事件），
+    // 不先关掉就会出现每条消息处理两次（真实事故：同一条真人消息被计成 2 条提交给模型）
+    const oldWs = this.ws;
+    if (oldWs && (oldWs.readyState === 0 || oldWs.readyState === 1)) {
+      this.log('warn', '旧 WebSocket 仍存活，先关闭再重连（避免消息重复处理）');
+      try { oldWs.removeAllListeners?.(); } catch { /* ignore */ }
+      try { oldWs.close(); } catch { try { oldWs.terminate?.(); } catch { /* ignore */ } }
+    }
+
     const url = `${this.wsUrl}?key=${encodeURIComponent(this.botKey)}`;
     this.log('info', `连接 KukeChat WebSocket… key=${maskSecret(this.botKey)}`);
 
-    const ws = new WebSocket(url);
+    let ws;
+    try {
+      ws = this._createSocket(url);
+    } catch (e) {
+      this.log('error', `创建 WebSocket 失败: ${e.message}`);
+      this._handleClose(1006, 'createSocket failed');
+      return;
+    }
     this.ws = ws;
 
     ws.on('open', () => {
       this.log('info', `WebSocket 已连接${this._reconnects ? `（重连第 ${this._reconnects} 次成功）` : ''}`);
       this._reconnects = 0;
+      this.halted = false;
+      this._haltReason = '';
+      this._stopProbe();
       this._startPing();
     });
 
@@ -625,11 +807,83 @@ export class KukeDriver {
     ws.on('close', (code, reason) => {
       this._stopPing();
       if (this._closed) { this.log('info', 'WebSocket 已主动关闭'); return; }
-      this._reconnects += 1;
-      this.log('warn', `WebSocket 断开 (code=${code}${reason ? ` ${reason}` : ''})，${this.reconnectDelay / 1000}s 后第 ${this._reconnects} 次重连…`);
-      clearTimeout(this._reconnectTimer);
-      this._reconnectTimer = setTimeout(() => this.connect(), this.reconnectDelay);
+      this._handleClose(typeof code === 'number' ? code : 1006, reason ? String(reason) : '');
     });
+  }
+
+  /**
+   * WS 断开后的重连决策（独立成方法便于单测）：
+   * - 鉴权类关闭码（1008 策略关闭 / 4001 / 4401 / 4403）或之前 REST 已判定 401 → 直接熔断
+   * - 连续失败次数 > maxReconnectAttempts → 熔断，转低频探活
+   * - 否则指数退避：base * 2^(n-1)（封顶 maxReconnectDelay）+ 0~20% 抖动
+   */
+  _handleClose(code, reason = '') {
+    if (this._closed) return;
+    this._stopPing();
+    const authClose = code === 1008 || code === 4001 || code === 4401 || code === 4403;
+    this._reconnects += 1;
+    if (authClose || this._authDead) {
+      this._halt(authClose ? `WS 以鉴权类关闭码 ${code} 断开（Bot Key 可能失效/被停用）` : `REST 返回 401（${this._authReason || 'Bot Key 无效'}）`);
+      return;
+    }
+    if (this._reconnects > this.maxReconnectAttempts) {
+      this._halt(`连续重连 ${this._reconnects - 1} 次均失败（最后 code=${code}${reason ? ` ${reason}` : ''}）`);
+      return;
+    }
+    const exp = Math.min(this.maxReconnectDelay, this.reconnectDelay * 2 ** (this._reconnects - 1));
+    const delay = Math.round(exp * (1 + Math.random() * 0.2)); // 抖动防惊群
+    this.log('warn', `WebSocket 断开 (code=${code}${reason ? ` ${reason}` : ''})，第 ${this._reconnects}/${this.maxReconnectAttempts} 次重连将于 ${(delay / 1000).toFixed(1)}s 后进行`);
+    clearTimeout(this._reconnectTimer);
+    this._reconnectTimer = setTimeout(() => this.connect(), delay);
+    this._reconnectTimer.unref?.();
+  }
+
+  /** 熔断：停止重连，打印明确告警，改为低频探活（恢复后自动重连） */
+  _halt(reason) {
+    clearTimeout(this._reconnectTimer);
+    this._reconnectTimer = null;
+    if (this.halted) return;
+    this.halted = true;
+    this._haltReason = reason;
+    this.log('error', `⛔ 已停止重连：${reason}。请去 KukeChat 后台确认 Bot Key 是否有效/机器人是否被停用，更新 .env 后重启。`);
+    this.log('info', `每 ${Math.round(this.probeInterval / 60000)} 分钟自动探活一次（GET /bot-api/me），恢复后自动重连`);
+    this._startProbe();
+  }
+
+  _noteAuthFailure(reason) {
+    this._authDead = true;
+    this._authReason = reason;
+    // 只告警/熔断一次；重连定时器由 _halt 清理
+    this._halt(`REST 返回 401（${reason}）`);
+  }
+
+  _startProbe() {
+    this._stopProbe();
+    if (this._closed) return;
+    const probe = async () => {
+      if (this._closed) return;
+      try {
+        await this.api('GET', '/bot-api/me');
+        // 探活成功 → 解除熔断并重连
+        this.log('info', '探活成功，Bot Key 已恢复，重新连接 WebSocket…');
+        this._authDead = false;
+        this._authReason = '';
+        this.halted = false;
+        this._haltReason = '';
+        this._reconnects = 0;
+        this._stopProbe();
+        this.connect();
+      } catch (e) {
+        this.log('debug', `探活失败（仍熔断中）: ${String(e.message).slice(0, 120)}`);
+      }
+    };
+    this._probeTimer = setInterval(probe, this.probeInterval);
+    this._probeTimer.unref?.();
+  }
+
+  _stopProbe() {
+    if (this._probeTimer) clearInterval(this._probeTimer);
+    this._probeTimer = null;
   }
 
   _startPing() {
@@ -648,9 +902,31 @@ export class KukeDriver {
     this._pingTimer = null;
   }
 
+  /** 手动强制重连（控制台「重连」按钮 / 熔断后人工恢复）：清熔断标记后重新建连 */
+  reconnect() {
+    clearTimeout(this._reconnectTimer);
+    this._reconnectTimer = null;
+    this._stopProbe();
+    this._stopPing();
+    if (this.ws) {
+      this._closed = true;
+      try { this.ws.close(1000, 'manual-reconnect'); } catch {}
+      this.ws = null;
+    }
+    this._closed = false;
+    this.halted = false;
+    this._haltReason = '';
+    this._authDead = false;
+    this._authReason = '';
+    this._reconnects = 0;
+    this.log('info', '手动重连 WebSocket（已清除熔断状态）');
+    this.connect();
+  }
+
   close() {
     this._closed = true;
     clearTimeout(this._reconnectTimer);
+    this._stopProbe();
     this._stopPing();
     if (this.ws) {
       try { this.ws.close(1000, 'shutdown'); } catch {}

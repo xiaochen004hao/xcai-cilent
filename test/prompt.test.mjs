@@ -14,7 +14,8 @@ test('系统提示词：占位符已替换，机械协议齐全', () => {
 
 test('系统提示词：精简版不再是巨型提示词', () => {
   const prompt = loadSystemPrompt(loadConfig({ name: 'XCAI' }));
-  assert.ok(prompt.length < 8000, `提示词过长: ${prompt.length} 字符`);
+  // 2026-12-18 工具扩容（ccw/stickers/ccwsearch/square/teamup 等入清单）→ 上限 8000 → 9000
+  assert.ok(prompt.length < 9000, `提示词过长: ${prompt.length} 字符`);
 });
 
 test('系统提示词：改名后替换名字', () => {
