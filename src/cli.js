@@ -146,34 +146,49 @@ async function main() {
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
 
-  // 平台健康检查端口（Render 等）：设了 PORT/HEALTH_PORT 就开一个
-  // 只回 200 的小 HTTP 服务，让容器平台知道"活着"不被杀。机器人逻辑不受影响。
+  // 平台健康检查端口（Render 等）：设了 PORT/HEALTH_PORT 就开一个 HTTP 服务。
+  // 控制台开启时**挂在同一个端口上**（云端只暴露一个公网端口，另开 7788 根本连不进来）：
+  //   /healthz 固定回健康 JSON（给平台/监控用），其余路径交给控制台（要密码）。
+  // 本地没设 PORT 时，控制台仍按 XCAI_CONSOLE_PORT 单独监听。
   const healthPort = Number(process.env.HEALTH_PORT || process.env.PORT || 0);
+  const consolePort = Number(config.consolePort || 0);
+  let consoleRc = null;
+  if (consolePort > 0) {
+    try {
+      consoleRc = createConsoleServer({ bot, config, logger: logger.child('Console') });
+    } catch (e) {
+      logger.error(`控制台启动失败（不影响机器人）: ${e.message}`);
+    }
+  }
+
   if (healthPort > 0) {
     const { createServer } = await import('node:http');
     createServer((req, res) => {
+      const pathname = String(req.url || '/').split('?')[0];
+      if (consoleRc && pathname !== '/healthz') { consoleRc.handle(req, res); return; }
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: true, uptime: Math.round(process.uptime()), sessions: bot.sessions.size }));
-    }).listen(healthPort, () => logger.info(`健康检查端口 : ${healthPort}（平台保活用）`));
-  }
-
-  // 本地运行期控制台（XCAI_CONSOLE_PORT 或 XCAI_CONSOLE=1 开启）
-  const consolePort = Number(config.consolePort || 0);
-  if (consolePort > 0 && consolePort !== healthPort) {
+    }).listen(healthPort, () => {
+      logger.info(`健康检查端口 : ${healthPort}（平台保活用，/healthz 回 JSON）`);
+      if (consoleRc) {
+        logger.info(`控制台    : http://0.0.0.0:${healthPort}/（同端口；${config.consolePassword ? '密码见 XCAI_CONSOLE_PASSWORD' : '未设密码，本次随机密码: ' + consoleRc.password}）`);
+        logger.warn('控制台已暴露在平台公网端口：请确认 XCAI_CONSOLE_PASSWORD 足够强（未设则每次重启换随机密码）');
+      }
+    });
+  } else if (consoleRc) {
     try {
-      const rc = createConsoleServer({ bot, config, logger: logger.child('Console') });
-      const { host, port } = await rc.listen();
+      const { host, port } = await consoleRc.listen();
       const shown = host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host;
-      logger.info(`控制台    : http://${shown}:${port}（${config.consolePassword ? '密码见 XCAI_CONSOLE_PASSWORD' : '未设密码，本次随机密码: ' + rc.password}）`);
+      logger.info(`控制台    : http://${shown}:${port}（${config.consolePassword ? '密码见 XCAI_CONSOLE_PASSWORD' : '未设密码，本次随机密码: ' + consoleRc.password}）`);
       if (config.consoleHost === '0.0.0.0') {
         logger.warn('控制台监听 0.0.0.0（可被外网访问）：请确认 XCAI_CONSOLE_PASSWORD 足够强，或只通过隧道/反代暴露');
-      }
-      if (!config.stateSyncToken && config.stateSyncUrl) {
-        logger.warn('已配 XCAI_STATE_SYNC_URL 但缺少 XCAI_STATE_SYNC_TOKEN：同步端点会拒绝，请两端配同一个 token');
       }
     } catch (e) {
       logger.error(`控制台启动失败（不影响机器人）: ${e.message}`);
     }
+  }
+  if (!config.stateSyncToken && config.stateSyncUrl) {
+    logger.warn('已配 XCAI_STATE_SYNC_URL 但缺少 XCAI_STATE_SYNC_TOKEN：同步端点会拒绝，请两端配同一个 token');
   }
 
   logger.info('已启动，等待群消息事件（Ctrl+C 退出）');

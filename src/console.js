@@ -552,12 +552,20 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
     return sendJson(res, 404, { ok: false, error: 'not found' });
   }
 
-  server = http.createServer((req, res) => {
-    handleRequest(req, res).catch((e) => {
+  /**
+   * 把控制台挂到别的 HTTP 服务上（云端只有一个公网端口时用）：
+   * cli.js 会把它接到健康检查端口上，路径照旧（/、/api/...）。
+   */
+  async function handle(req, res) {
+    try {
+      await handleRequest(req, res);
+    } catch (e) {
       log('error', `控制台请求出错: ${e.stack || e.message}`);
       try { if (!res.headersSent) sendJson(res, 500, { ok: false, error: e.message }); else res.end(); } catch {}
-    });
-  });
+    }
+  }
+
+  server = http.createServer((req, res) => { handle(req, res); });
 
   function listen() {
     return new Promise((resolve, reject) => {
@@ -580,5 +588,5 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
     });
   }
 
-  return { server, listen, close, get port() { return port; }, password, generated };
+  return { server, listen, close, handle, get port() { return port; }, password, generated };
 }

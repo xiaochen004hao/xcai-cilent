@@ -28,7 +28,7 @@
    - **Branch**：`main`
    - **Region**：`Singapore（Southeast Asia）`，国内访问延迟最低
    - **Instance Type**：`Free`（0.1 CPU / 512 MB）
-   - **Health Check Path**：`/`（`src/cli.js` 对任意路径都返回 200 JSON）
+   - **Health Check Path**：`/healthz`（固定回健康 JSON；开了控制台时 `/` 是控制台页面）
    - **Auto-Deploy**：`On Commit`
 4. **Environment Variables** 只填必填项：
    - `XCAI_BOT_KEY` = 机器人 Key（`kcb_li…`）
@@ -36,9 +36,9 @@
    - 可选 `XCAI_LOG_LEVEL=info`（不设默认会刷 debug 日志）
    - **不要设 `PORT`**：Render 自动注入，`src/cli.js` 会读它并起健康检查端口
 5. 点 **Deploy Web Service**，等状态变 `Live`
-6. 浏览器访问 `https://你的服务名.onrender.com/`，返回 `{"ok":true,"uptime":…,"sessions":…}` 即成功
+6. 浏览器访问 `https://你的服务名.onrender.com/healthz`，返回 `{"ok":true,"uptime":…,"sessions":…}` 即成功
 7. **接保活监控（必做）**：[UptimeRobot](https://uptimerobot.com) 免费版 → 新建 HTTP(s) 监控：
-   - URL：`https://你的服务名.onrender.com/`（注意别把中文标点复制进去）
+   - URL：`https://你的服务名.onrender.com/healthz`（注意别把中文标点复制进去）
    - 间隔：**5 分钟**（免费版最快值，必须小于 15 分钟休眠阈值）
    - 保存后状态为 **Up** 即完成
 8. 看 Render 的 **Logs** 确认：`机器人身份 : XCAI (#…)`、`健康检查端口 : …`、`已启动，等待群消息事件`
@@ -55,6 +55,44 @@
   `npm config set registry https://registry.npmjs.org` → 删掉 `package-lock.json` → `npm install --package-lock-only`
 - **Live 但机器人不回话**：看 Logs 是否 `机器人 Key 自检失败`，多半是 Key 复制带了空格或已被重置
 - **进程反复重启（OOM）**：512 MB 偏紧，可在 Render 提升实例规格（付费档）
+
+### 千问 / 元宝凭证（云端没有持久盘）
+
+本地是运行 `npm run qianwen:login` 导出 `.state/qianwen-session.json` 后自动加载；
+**Render 上的文件系统是临时的，放进镜像或挂目录都会在重启后消失**，所以凭证必须走环境变量。
+
+千问（只需两条，`XSRF-TOKEN` 与 `b-user-id` 会从 Cookie 里自动解析）：
+
+```
+XCAI_MAIN_PROVIDER=qianwen-web
+XCAI_QIANWEN_COOKIE=本地 .state/qianwen-session.json 里的 cookie 整串
+XCAI_QIANWEN_USER_ID=本地 .state/qianwen-session.json 里的 userId
+```
+
+本地取值的命令：
+
+```powershell
+$s = Get-Content .state\qianwen-session.json -Raw | ConvertFrom-Json
+$s.cookie      # 填 XCAI_QIANWEN_COOKIE
+$s.userId      # 填 XCAI_QIANWEN_USER_ID
+```
+
+元宝同理：`XCAI_YUANBAO_COOKIE` + `XCAI_YUANBAO_HEADERS`（后者是 JSON 字符串）+ `XCAI_MAIN_PROVIDER=yuanbao-web`。
+凭据缺失时 `src/cli.js` 只告警并自动回退到 chatglm，机器人不会挂，但主模型不是你要的那个。
+
+### 运行期控制台（Render 上打不开的原因）
+
+控制台默认监听 `127.0.0.1:7788`，那是**容器内部**地址；Render 只把 `$PORT` 暴露到公网，所以 `127.0.0.1:7788` 永远连不上。
+现在的实现是：只要同时存在 `PORT` 和控制台开关，控制台就**挂到平台同一个公网端口**上：
+
+```
+XCAI_CONSOLE=1
+XCAI_CONSOLE_PASSWORD=换一个足够强的口令
+```
+
+保存后访问 `https://你的服务名.onrender.com/` 就是控制台登录页，`/healthz` 仍回健康 JSON（监控继续用这个）。
+控制台暴露在公网，**必须设强密码**；不设的话每次重启会换一个随机密码（只能从 Logs 里抄，很麻烦）。
+本地开发不设 `PORT` 时，控制台照旧单独监听 `7788`。
 
 ---
 
