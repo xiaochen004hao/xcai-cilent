@@ -1,0 +1,30 @@
+{
+  "lastIds": {
+    "g3": "2"
+  },
+  "welcomed": {},
+  "groupSettings": {},
+  "promptHash": "cfcca82923",
+  "sessions": {
+    "g3": {
+      "messageCount": 2,
+      "createdAt": "2026-12-17T19:49:18.144Z",
+      "promptHash": "cfcca82923",
+      "aiProvider": "chatglm",
+      "aiModel": "glm-5.4",
+      "glmConversationId": "glm-conv-1",
+      "qianwenSessionId": "",
+      "qianwenParentReqId": "",
+      "yuanbaoConversationId": "",
+      "platformSessions": {
+        "chatglm|glm-5.4": {
+          "conversationId": "glm-conv-1",
+          "updatedAt": "2026-12-17T19:49:18.171Z"
+        }
+      },
+      "thinking": "fast",
+      "updatedAt": "2026-12-17T19:49:18.171Z"
+    }
+  },
+  "updatedAt": "2026-12-17T19:49:18.171Z"
+}

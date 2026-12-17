@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "updatedAt": "2026-12-17T20:07:29.721Z",
+  "sessions": [
+    {
+      "conversationId": "6b243e44aa9a2b15f23cc56d",
+      "assistantId": "65940acff94777010aa6b796",
+      "model": "glm-5.4",
+      "thinking": "deep",
+      "title": "【SILENCE】",
+      "messageCount": 40,
+      "lastModel": "glm-5.4",
+      "lastThinking": "deep",
+      "lastText": "【SILENCE】",
+      "reasoningLength": 0,
+      "updatedAt": "2026-12-17T20:07:29.720Z",
+      "createdAt": "2026-12-17T19:55:51.237Z"
+    }
+  ]
+}

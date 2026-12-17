@@ -1,0 +1,64 @@
+{
+  "lastIds": {
+    "1357": 1573821,
+    "2248": 1573820
+  },
+  "welcomed": {},
+  "groupSettings": {
+    "2248": {
+      "enabled": true,
+      "provider": "chatglm",
+      "model": "glm-5.4",
+      "thinking": "",
+      "updatedAt": "2026-12-17T19:55:37.362Z"
+    }
+  },
+  "promptHash": "cfcca82923",
+  "sessions": {
+    "1357": {
+      "messageCount": 1,
+      "createdAt": "2026-12-17T20:05:50.805Z",
+      "promptHash": "cfcca82923",
+      "aiProvider": "qianwen-web",
+      "aiModel": "tongyi-qwen38-flash-model",
+      "glmConversationId": "",
+      "qianwenSessionId": "3151ee23-7bbc-462e-b405-9534406ee93b",
+      "qianwenParentReqId": "c379bb142a7844ef8a0db801c3cb4b9a",
+      "yuanbaoConversationId": "",
+      "platformSessions": {
+        "qianwen-web|tongyi-qwen38-flash-model": {
+          "sessionId": "3151ee23-7bbc-462e-b405-9534406ee93b",
+          "parentReqId": "c379bb142a7844ef8a0db801c3cb4b9a",
+          "updatedAt": "2026-12-17T20:08:20.695Z"
+        }
+      },
+      "thinking": "deep",
+      "updatedAt": "2026-12-17T20:08:20.695Z"
+    },
+    "2248": {
+      "messageCount": 19,
+      "createdAt": "2026-12-17T18:23:42.048Z",
+      "promptHash": "cfcca82923",
+      "aiProvider": "chatglm",
+      "aiModel": "glm-5.4",
+      "glmConversationId": "6b243e44aa9a2b15f23cc56d",
+      "qianwenSessionId": "36882320-2bcc-45cc-af95-d9a30c66b33d",
+      "qianwenParentReqId": "73c65c2072324cdaa6767534e5e985e0",
+      "yuanbaoConversationId": "",
+      "platformSessions": {
+        "qianwen-web|tongyi-qwen38-flash-model": {
+          "sessionId": "36882320-2bcc-45cc-af95-d9a30c66b33d",
+          "parentReqId": "73c65c2072324cdaa6767534e5e985e0",
+          "updatedAt": "2026-12-17T19:52:06.994Z"
+        },
+        "chatglm|glm-5.4": {
+          "conversationId": "6b243e44aa9a2b15f23cc56d",
+          "updatedAt": "2026-12-17T20:08:20.695Z"
+        }
+      },
+      "thinking": "deep",
+      "updatedAt": "2026-12-17T20:08:20.695Z"
+    }
+  },
+  "updatedAt": "2026-12-17T20:12:05.768Z"
+}

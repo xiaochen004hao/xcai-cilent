@@ -1,0 +1,129 @@
+{
+  "lastIds": {
+    "group-9": "9",
+    "group-5": "5",
+    "group-t": "t",
+    "group-dup": "dup-1",
+    "group-dup2": "d1"
+  },
+  "welcomed": {},
+  "groupSettings": {},
+  "promptHash": "cfcca82923",
+  "sessions": {
+    "group-9": {
+      "glmConversationId": "glm-conv-old",
+      "promptHash": "cfcca82923",
+      "messageCount": 1,
+      "createdAt": "2026-12-17T19:49:20.777Z",
+      "aiProvider": "chatglm",
+      "aiModel": "glm-5.4",
+      "qianwenSessionId": "",
+      "qianwenParentReqId": "",
+      "yuanbaoConversationId": "",
+      "platformSessions": {
+        "chatglm|glm-5.4": {
+          "conversationId": "glm-conv-old",
+          "updatedAt": "2026-12-17T19:49:21.198Z"
+        }
+      },
+      "thinking": "fast",
+      "updatedAt": "2026-12-17T19:49:21.198Z"
+    },
+    "group-new": {
+      "messageCount": 1,
+      "createdAt": "2026-12-17T19:49:21.214Z",
+      "promptHash": "cfcca82923",
+      "aiProvider": "chatglm",
+      "aiModel": "glm-5.4",
+      "glmConversationId": "glm-conv-1",
+      "qianwenSessionId": "",
+      "qianwenParentReqId": "",
+      "yuanbaoConversationId": "",
+      "platformSessions": {
+        "chatglm|glm-5.4": {
+          "conversationId": "glm-conv-1",
+          "updatedAt": "2026-12-17T19:49:21.216Z"
+        }
+      },
+      "thinking": "fast",
+      "updatedAt": "2026-12-17T19:49:21.216Z"
+    },
+    "group-5": {
+      "messageCount": 1,
+      "createdAt": "2026-12-17T19:49:21.225Z",
+      "promptHash": "cfcca82923",
+      "aiProvider": "chatglm",
+      "aiModel": "glm-5.4",
+      "glmConversationId": "glm-conv-1",
+      "qianwenSessionId": "",
+      "qianwenParentReqId": "",
+      "yuanbaoConversationId": "",
+      "platformSessions": {
+        "chatglm|glm-5.4": {
+          "conversationId": "glm-conv-1",
+          "updatedAt": "2026-12-17T19:49:21.635Z"
+        }
+      },
+      "thinking": "fast",
+      "updatedAt": "2026-12-17T19:49:21.635Z"
+    },
+    "group-t": {
+      "messageCount": 1,
+      "createdAt": "2026-12-17T19:49:25.159Z",
+      "promptHash": "cfcca82923",
+      "aiProvider": "chatglm",
+      "aiModel": "glm-5.4",
+      "glmConversationId": "c-script",
+      "qianwenSessionId": "",
+      "qianwenParentReqId": "",
+      "yuanbaoConversationId": "",
+      "platformSessions": {
+        "chatglm|glm-5.4": {
+          "conversationId": "c-script",
+          "updatedAt": "2026-12-17T19:49:25.576Z"
+        }
+      },
+      "thinking": "fast",
+      "updatedAt": "2026-12-17T19:49:25.576Z"
+    },
+    "group-dup": {
+      "messageCount": 1,
+      "createdAt": "2026-12-17T19:49:25.597Z",
+      "promptHash": "cfcca82923",
+      "aiProvider": "chatglm",
+      "aiModel": "glm-5.4",
+      "glmConversationId": "glm-conv-1",
+      "qianwenSessionId": "",
+      "qianwenParentReqId": "",
+      "yuanbaoConversationId": "",
+      "platformSessions": {
+        "chatglm|glm-5.4": {
+          "conversationId": "glm-conv-1",
+          "updatedAt": "2026-12-17T19:49:26.009Z"
+        }
+      },
+      "thinking": "fast",
+      "updatedAt": "2026-12-17T19:49:26.009Z"
+    },
+    "group-dup2": {
+      "messageCount": 1,
+      "createdAt": "2026-12-17T19:49:26.032Z",
+      "promptHash": "cfcca82923",
+      "aiProvider": "chatglm",
+      "aiModel": "glm-5.4",
+      "glmConversationId": "conv-x",
+      "qianwenSessionId": "",
+      "qianwenParentReqId": "",
+      "yuanbaoConversationId": "",
+      "platformSessions": {
+        "chatglm|glm-5.4": {
+          "conversationId": "conv-x",
+          "updatedAt": "2026-12-17T19:49:26.446Z"
+        }
+      },
+      "thinking": "fast",
+      "updatedAt": "2026-12-17T19:49:26.446Z"
+    }
+  },
+  "updatedAt": "2026-12-17T19:49:26.446Z"
+}
