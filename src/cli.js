@@ -2,9 +2,12 @@
 /**
  * XCAI 群聊机器人入口
  *
- *   node src/cli.js                        # 云端：KukeChat WebSocket + GLM-5.4
+ *   node src/cli.js                        # 云端：KukeChat WebSocket + AMD GPU Cloud（DeepSeek-V4.1-Flash）
  *   node src/cli.js --demo                 # 本地命令行模拟群聊
  *   node src/cli.js --demo "小明：@XCAI 你好"  # 本地一句话测试
+ *
+ * 默认主模型：AMD GPU Cloud DeepSeek-V4.1-Flash；限流/异常时同 Key 自动降级 GLM-5.3-Flash。
+ * 网页通道（GLM 网页版 / 千问国内版 / 腾讯元宝）只能在控制台按群手动选择，不参与自动降级。
  */
 import readline from 'node:readline/promises';
 import path from 'node:path';
@@ -12,6 +15,7 @@ import { pathToFileURL } from 'node:url';
 import { stdin as input, stdout as output } from 'node:process';
 import { XCAIBot } from './bot.js';
 import { normalizeMainProvider } from './ai.js';
+import { AMD_DEFAULT_MODEL, AMD_FALLBACK_MODEL, AMD_DEFAULT_BASE, providerLabel } from './providers.js';
 import { DemoDriver } from './drivers.js';
 import { KukeDriver } from './kuke.js';
 import { loadConfig } from './config.js';
@@ -30,79 +34,75 @@ async function main() {
   const logger = createLogger({ level: config.logLevel, tag: 'XCAI' });
 
   const providerWanted = normalizeMainProvider(config.mainProvider);
+  const amdReady = Boolean(String(config.amdApiKey || '').trim());
+  const chatglmReady = Boolean(config.chatglmRefreshToken || config.chatglmCookieString);
   const qianwenReady = Boolean(config.qianwenCookie && config.qianwenUserId && config.qianwenDeviceId);
   const yuanbaoReady = Boolean(config.yuanbaoCookie && Object.keys(config.yuanbaoHeaders || {}).length);
-  const zaiReady = Boolean(String(config.zaiApiKey || '').trim());
-  const hy4Ready = Boolean(String(config.hy4ApiKey || '').trim());
-  const mainIsQianwen = providerWanted === 'qianwen-web' && qianwenReady;
-  const mainIsYuanbao = providerWanted === 'yuanbao-web' && yuanbaoReady;
-  const mainIsZai = providerWanted === 'zai' && zaiReady;
-  const mainIsHy4 = providerWanted === 'hy4' && hy4Ready;
-  if (!mainIsQianwen && !mainIsYuanbao && !mainIsZai && !mainIsHy4 && !config.chatglmRefreshToken && !config.chatglmCookieString) {
-    logger.error('缺少 GLM 登录凭证：请设置 CHATGLM_REFRESH_TOKEN（或 CHATGLM_COOKIE_STRING），或改用 XCAI_MAIN_PROVIDER=qianwen-web / yuanbao-web / zai / hy4（Z.AI 需 ZAI_API_KEY，Hy4 需 HY4_API_KEY）');
+  const readyOf = { amd: amdReady, chatglm: chatglmReady, 'qianwen-web': qianwenReady, 'yuanbao-web': yuanbaoReady };
+  if (!amdReady && !chatglmReady && !qianwenReady && !yuanbaoReady) {
+    logger.error('缺少可用的 AI 凭证：请在 .env 配置 XCAI_AMD_API_KEY（AMD GPU Cloud，默认主模型 DeepSeek-V4.1-Flash + 自动降级 GLM-5.3-Flash）；或配置网页通道凭证 CHATGLM_REFRESH_TOKEN / 千问 / 元宝');
     process.exit(1);
   }
   if (providerWanted === 'qianwen-web' && !qianwenReady) {
-    logger.warn('XCAI_MAIN_PROVIDER=qianwen-web 但未配置千问国内版凭证（运行 npm run qianwen:login 导出 .state/qianwen-session.json），本次回退为 chatglm 主模型');
+    logger.warn('XCAI_MAIN_PROVIDER=qianwen-web 但未配置千问国内版凭证（运行 npm run qianwen:login 导出 .state/qianwen-session.json），本次自动改用其它可用通道');
   }
   if (providerWanted === 'yuanbao-web' && !yuanbaoReady) {
-    logger.warn('XCAI_MAIN_PROVIDER=yuanbao-web 但未配置元宝凭证（运行 npm run yuanbao:login 导出 .state/yuanbao-session.json），本次回退为 chatglm 主模型');
+    logger.warn('XCAI_MAIN_PROVIDER=yuanbao-web 但未配置元宝凭证（运行 npm run yuanbao:login 导出 .state/yuanbao-session.json），本次自动改用其它可用通道');
   }
-  if (providerWanted === 'zai' && !zaiReady) {
-    logger.warn('XCAI_MAIN_PROVIDER=zai 但未配置 Z.AI API Key（ZAI_API_KEY），本次回退为 chatglm 主模型');
+  if (providerWanted === 'amd' && !amdReady) {
+    logger.warn('XCAI_MAIN_PROVIDER=amd 但未配置 AMD API Key（XCAI_AMD_API_KEY）：请到 https://developer.amd.com.cn 创建 Key 写入 .env；当前将临时使用其它可用通道');
   }
-  if (providerWanted === 'hy4' && !hy4Ready) {
-    logger.warn('XCAI_MAIN_PROVIDER=hy4 但未配置 AMD Hy4 API Key（HY4_API_KEY），本次回退为 chatglm 主模型');
+  if (providerWanted === 'chatglm' && !chatglmReady) {
+    logger.warn('XCAI_MAIN_PROVIDER=chatglm 但未配置 GLM 网页凭证（CHATGLM_REFRESH_TOKEN），本次自动改用其它可用通道');
   }
+  // 与实际生效的主通道保持一致（Bot 构造函数里的回退顺序：请求方 → amd → chatglm → 千问 → 元宝；未配 AMD 时 amd 让位给已配的网页凭证）
+  let mainProv = providerWanted;
+  if (!readyOf[mainProv]) mainProv = amdReady ? 'amd' : (chatglmReady ? 'chatglm' : (qianwenReady ? 'qianwen-web' : 'yuanbao-web'));
+  if (mainProv === 'amd' && !amdReady) mainProv = chatglmReady ? 'chatglm' : (qianwenReady ? 'qianwen-web' : 'yuanbao-web');
   if (!demo && !config.botKey) {
     logger.error('缺少机器人 Key：请设置 XCAI_BOT_KEY（或 KUKE_BOT_KEY）。本地测试可用 --demo');
     process.exit(1);
   }
 
   // 启动横幅（敏感信息脱敏）
+  const thinkingLabel = { fast: 'fast（最低思考，默认）', deep: 'deep（深度思考）', max: 'max（最强推理）' }[config.thinking] || config.thinking;
   console.log('');
   logger.info('════════ XCAI Bot 启动 ════════');
-  if (mainIsQianwen) {
-    logger.info(`AI 服务   : 千问国内版 (www.qianwen.com → chat2.qianwen.com) ${qianwenModelLabel(config.qianwenModel)} / 思考 ${config.thinking}`);
+  if (mainProv === 'amd') {
+    logger.info(`AI 服务   : AMD GPU Cloud (${config.amdBase || AMD_DEFAULT_BASE}) ${config.model || AMD_DEFAULT_MODEL} / 思考 ${thinkingLabel}`);
+    logger.info(`AMD 凭证  : ${maskSecret(config.amdApiKey)}`);
+  } else if (mainProv === 'qianwen-web') {
+    logger.info(`AI 服务   : 千问国内版 (www.qianwen.com → chat2.qianwen.com) ${qianwenModelLabel(config.qianwenModel)} / 思考 ${thinkingLabel}`);
     logger.info(`千问凭证  : 用户 ${maskSecret(config.qianwenUserId)} · 设备 ${maskSecret(config.qianwenDeviceId)} · Cookie ${config.qianwenCookie.length} 字符 · 分组 ${qianwenGroupLabel(config.qianwenGroupId)}`);
-  } else if (mainIsYuanbao) {
-    logger.info(`AI 服务   : 腾讯元宝 (yuanbao.tencent.com) DeepSeek 思考模式 / 思考 ${config.thinking}`);
+  } else if (mainProv === 'yuanbao-web') {
+    logger.info(`AI 服务   : 腾讯元宝 (yuanbao.tencent.com) DeepSeek 思考模式 / 思考 ${thinkingLabel}`);
     logger.info(`元宝凭证  : Cookie ${config.yuanbaoCookie.length} 字符 · 签名头 ${Object.keys(config.yuanbaoHeaders || {}).length} 项 · 模型 ${config.yuanbaoChatModelId}`);
-  } else if (mainIsZai) {
-    logger.info(`AI 服务   : Z.AI 开放平台 (${config.zaiBase}) ${config.zaiModel || 'glm-4.7-flash'} / 思考 ${config.thinking}`);
-    logger.info(`Z.AI 凭证 : ${maskSecret(config.zaiApiKey)}`);
-  } else if (mainIsHy4) {
-    logger.info(`AI 服务   : AMD GPU Cloud (${config.hy4Base}) ${config.hy4Model || 'Hy4-flash'} / 思考 ${config.thinking}`);
-    logger.info(`Hy4 凭证  : ${maskSecret(config.hy4ApiKey)}`);
   } else {
-    logger.info(`AI 服务   : chatglm.cn  ${config.model} / 思考 ${config.thinking}`);
+    logger.info(`AI 服务   : GLM 网页版 chatglm.cn ${config.chatglmModel || 'glm-5.4'} / 思考 ${thinkingLabel}`);
     logger.info(`GLM 凭证  : ${maskSecret(config.chatglmRefreshToken || config.chatglmCookieString)}`);
   }
+  if (mainProv !== providerWanted) {
+    logger.info(`主通道回退 : 配置为 ${providerLabel(providerWanted, true)}（${providerWanted}），因缺凭证改用 ${providerLabel(mainProv, true)}`);
+  }
   logger.info(`运行模式  : ${demo ? '本地演示 (demo)' : `KukeChat (${config.kukeApiBase})`}`);
-  logger.info(`联网搜索  : ${config.isNetworking ? 'GLM 自带联网（is_networking）' : '关闭'}`);
+  logger.info(`联网搜索  : ${mainProv === 'chatglm' ? `GLM 网页版自带联网（${config.chatglmNetworking ? '开启' : '关闭'}）` : '当前主通道无内置联网（仅手动选 GLM 网页版的群使用其联网）'}`);
   logger.info(`自主续发  : 最多 ${config.echoLimit} 条 / ${Math.round((config.echoWindowMs || 90000) / 1000)}s 内`);
   logger.info(`消息合批  : ${config.batchMs ? `${config.batchMs}ms 窗口（文字+图片并成一轮）` : '关闭'}`);
   logger.info(`日志级别  : ${config.logLevel}（XCAI_LOG_LEVEL=debug 看原始事件）`);
   logger.info(`状态文件  : ${config.stateFile}`);
-  const fbParts = [];
-  const fbWanted = String(config.fallbackProvider || '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
-  const fbOrder = (fbWanted.length ? fbWanted : [
-    config.fallbackKey && config.fallbackBase && 'openai',
-    zaiReady && !mainIsZai && 'zai',
-    hy4Ready && !mainIsHy4 && 'hy4',
-    qianwenReady && !mainIsQianwen && 'qianwen-web',
-    yuanbaoReady && !mainIsYuanbao && 'yuanbao-web',
-  ].filter(Boolean))
-    .filter((x) => !(mainIsQianwen && (x === 'qianwen-web' || x === 'qianwen')))
-    .filter((x) => !(mainIsZai && (x === 'zai' || x === 'z.ai' || x === 'z-ai')))
-    .filter((x) => !(mainIsHy4 && (x === 'hy4' || x === 'hy4-flash' || x === 'amd')))
-    .filter((x) => !(mainIsYuanbao && (x === 'yuanbao-web' || x === 'yuanbao')));
-  if (fbOrder.includes('openai') && config.fallbackKey && config.fallbackBase) fbParts.push(`OpenAI 兼容(${config.fallbackModels.join('→')})`);
-  if (fbOrder.some((x) => x === 'zai' || x === 'z.ai' || x === 'z-ai') && zaiReady) fbParts.push(`Z.AI(${config.zaiModel || 'glm-4.7-flash'})`);
-  if (fbOrder.some((x) => x === 'hy4' || x === 'hy4-flash' || x === 'amd') && hy4Ready) fbParts.push(`Hy4(${config.hy4Model || 'Hy4-flash'})`);
-  if (fbOrder.some((x) => x === 'qianwen-web' || x === 'qianwen') && qianwenReady) fbParts.push(`千问国内版(${qianwenModelLabel(config.qianwenModel)})`);
-  if (fbOrder.some((x) => x === 'yuanbao-web' || x === 'yuanbao') && yuanbaoReady) fbParts.push('元宝(DeepSeek思考)');
-  logger.info(`限流降级  : ${fbParts.length ? `${fbParts.join(' → ')}（主模型 429/异常时自动顶上）` : '未配置（XCAI_FALLBACK_BASE/KEY 或千问国内版凭证，限流时走冷却等待）'}`);
+  // 自动降级：只使用 AMD API 模型（默认 GLM-5.3-Flash），与主模型共享同一个 Key 与限流队列
+  const fbWanted = (Array.isArray(config.amdFallbackModels) ? config.amdFallbackModels : [config.amdFallbackModels])
+    .map((x) => String(x || '').trim()).filter(Boolean);
+  const fbList = (fbWanted.length ? fbWanted : [AMD_FALLBACK_MODEL])
+    .filter((m) => !(mainProv === 'amd' && m === (config.model || AMD_DEFAULT_MODEL)));
+  if (amdReady && fbList.length) {
+    logger.info(`限流降级  : AMD ${fbList.join(' → ')}（主模型 429/异常时自动顶上，仅 AMD API 模型）`);
+  } else if (!amdReady) {
+    logger.info('限流降级  : 未启用（需要 XCAI_AMD_API_KEY 才能启用 AMD 自动降级；网页通道仅支持控制台按群手动选择）');
+  } else {
+    logger.info(`限流降级  : 未启用（降级模型与主模型 ${config.model || AMD_DEFAULT_MODEL} 相同；可在 XCAI_AMD_FALLBACK_MODELS 配置其它 AMD 模型）`);
+  }
+  logger.info(`AMD 限流  : 并发 ${config.amdConcurrency} · 最小间隔 ${config.amdMinIntervalMs}ms · 重试 ${config.amdMaxRetries} 次 · 超时 ${config.amdTimeout}ms`);
   if (!demo) logger.info(`机器人Key : ${maskSecret(config.botKey)}`);
   logger.info('════════════════════════════════');
   console.log('');

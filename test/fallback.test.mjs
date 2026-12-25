@@ -35,7 +35,7 @@ test('OpenAICompatClient：正常返回 choices[0].message.content，裸 Bearer 
     calls.push({ url, init });
     return json({ choices: [{ message: { role: 'assistant', content: '降级回复' } }] });
   };
-  const c = new OpenAICompatClient({ apiKey: 'KEY1', base: 'https://api.deepseek.com', fetchImpl });
+  const c = new OpenAICompatClient({ apiKey: 'KEY1', base: 'https://api.deepseek.com', models: ['deepseek-chat'], fetchImpl });
   const out = await c.chat([{ role: 'user', content: 'hi' }]);
   assert.equal(out, '降级回复');
   assert.equal(calls[0].url, 'https://api.deepseek.com/chat/completions');
@@ -56,7 +56,7 @@ test('OpenAICompatClient：<think> 思考块剥掉（deepseek-reasoner 同款行
 });
 
 test('OpenAICompatClient：401 自动熔断 10 分钟，熔断期内直接拒绝', async () => {
-  const c = new OpenAICompatClient({ apiKey: 'BAD', base: 'https://x', fetchImpl: async () => json({ error: { message: 'invalid api key' } }, 401) });
+  const c = new OpenAICompatClient({ apiKey: 'BAD', base: 'https://x', models: ['deepseek-chat'], fetchImpl: async () => json({ error: { message: 'invalid api key' } }, 401) });
   await assert.rejects(() => c.chat([{ role: 'user', content: 'hi' }]), /鉴权失败/);
   assert.equal(c.available, false, '401 后要熔断');
   await assert.rejects(() => c.chat([{ role: 'user', content: 'hi' }]), /熔断/);
@@ -70,7 +70,7 @@ test('OpenAICompatClient：多模型接力（429 换下一个）', async () => {
     if (body.model === 'deepseek-chat') return json({ message: 'rate limited' }, 429);
     return json({ choices: [{ message: { role: 'assistant', content: '接上了' } }] });
   };
-  const c = new OpenAICompatClient({ apiKey: 'K', base: 'https://x', models: ['deepseek-chat', 'ep-doubao-1'], fetchImpl });
+  const c = new OpenAICompatClient({ apiKey: 'K', base: 'https://x', models: ['deepseek-chat', 'ep-doubao-1'], maxRetries: 0, fetchImpl });
   const out = await c.chat([{ role: 'user', content: 'hi' }]);
   assert.equal(out, '接上了');
   assert.deepEqual(calls, ['deepseek-chat', 'ep-doubao-1']);
@@ -80,9 +80,11 @@ test('OpenAICompatClient：多模型接力（429 换下一个）', async () => {
 test('OpenAICompatClient：未配置就不可用', async () => {
   const noKey = new OpenAICompatClient({ base: 'https://x', fetchImpl: async () => json({}) });
   assert.equal(noKey.available, false);
-  await assert.rejects(() => noKey.chat([]), /XCAI_FALLBACK_KEY/);
-  const noBase = new OpenAICompatClient({ apiKey: 'K', fetchImpl: async () => json({}) });
-  assert.equal(noBase.available, false);
+  await assert.rejects(() => noKey.chat([]), /XCAI_AMD_API_KEY/);
+  // 不传 base 时默认使用 AMD GPU Cloud 官方地址
+  const defaultBase = new OpenAICompatClient({ apiKey: 'K', fetchImpl: async () => json({}) });
+  assert.equal(defaultBase.base, 'https://developer.amd.com.cn/radeon/api/v1');
+  assert.equal(defaultBase.available, true);
 });
 
 test('限流降级：主模型 429 → 备用通道顶一轮，回复正常发出，且记了降级补记', async () => {
@@ -92,13 +94,12 @@ test('限流降级：主模型 429 → 备用通道顶一轮，回复正常发�
     return json({ choices: [{ message: { role: 'assistant', content: '（备用模型回复）我在的' } }] });
   };
   const bot = new XCAIBot({
-    chatglmRefreshToken: 'REFRESH-1', model: 'glm-5.4', thinking: 'fast',
+    chatglmRefreshToken: 'REFRESH-1', mainProvider: 'chatglm', model: 'glm-5.4', thinking: 'fast',
     persistCredentials: false, storageDir: 'test/.state',
     stateFile: 'test/.state/bot-fallback.json',
     fetchImpl: createRateLimitedGLMFetch(),
     logLevel: 'quiet', batchMs: 0,
-    fallbackBase: 'https://api.deepseek.com', fallbackKey: 'DSKEY', fallbackModels: ['deepseek-chat'],
-    fallbackProvider: 'openai',
+    amdBase: 'https://api.amd.test/v1', amdApiKey: 'AMDKEY', amdFallbackModels: ['GLM-5.3-Flash'],
   });
   bot.fallback._fetch = bgFetch;
 
@@ -122,17 +123,37 @@ test('限流降级：主模型 429 → 备用通道顶一轮，回复正常发�
   // 3) 记了降级补记，下一轮正常请求（恢复后）会带上
   const session = bot.sessions.get('g1');
   assert.ok(session.backend.fallbackLog.length >= 1);
+  // 4) 降级请求走的是 AMD API（不是网页通道），且提示词没有 GLM 网页联网口径
+  assert.equal(bgCalls[0].url, 'https://api.amd.test/v1/chat/completions');
+  assert.equal(bgCalls[0].body.model, 'GLM-5.3-Flash');
+  assert.equal(bgCalls[0].body.reasoning_effort, 'low', 'GLM-5.3-Flash fast → reasoning_effort=low');
+  // 规则提醒 + 状态块（user 消息）里必须按 AMD 的真实能力（无内置联网）下发口径
+  const userMsg = String(bgCalls[0].body.messages[1].content);
+  assert.match(userMsg, /你\*\*没有\*\*联网搜索能力|看不了联网/, 'AMD 通道没有内置联网');
+  assert.doesNotMatch(userMsg, /你\*\*自带联网\*\*/, '不能声称自带联网');
+  assert.doesNotMatch(userMsg, /自带联网，不必调工具/);
+  // 5) 观测数据：降级次数、会话运行态、模型统计、事件流都记上了
+  assert.ok(bot._fallbackCount >= 1, '降级计数（主轮 + 回声轮）');
+  assert.equal(bot._fallbackCount, session.fallbackCount);
+  assert.equal(session.lastFallback, true);
+  assert.equal(session.lastProvider, 'amd');
+  assert.equal(session.lastModelUsed, 'GLM-5.3-Flash');
+  assert.ok(bot.getModelStats()['amd|GLM-5.3-Flash']?.fallbacks >= 1);
+  assert.ok(bot.getEvents().some((e) => e.type === 'fallback'));
+  assert.ok(bot._fallbackReplies.get('g1')?.length >= 1, '记下降级回答标记');
+  const rt = bot.getSessionRuntime(session);
+  assert.equal(rt.lastFallback, true);
+  assert.equal(rt.lastProvider, 'amd');
 });
 
 test('限流降级：降级也失败 → 抛回原错误，走冷却流程（消息不丢）', async () => {
   const bot = new XCAIBot({
-    chatglmRefreshToken: 'REFRESH-1', model: 'glm-5.4', thinking: 'fast',
+    chatglmRefreshToken: 'REFRESH-1', mainProvider: 'chatglm', model: 'glm-5.4', thinking: 'fast',
     persistCredentials: false, storageDir: 'test/.state',
     stateFile: 'test/.state/bot-fallback-2.json',
     fetchImpl: createRateLimitedGLMFetch(),
     logLevel: 'quiet', batchMs: 0, rateLimitCooldownMs: 50,
-    fallbackBase: 'https://api.deepseek.com', fallbackKey: 'DSKEY',
-    fallbackProvider: 'openai',
+    amdBase: 'https://api.amd.test/v1', amdApiKey: 'AMDKEY', amdFallbackModels: ['GLM-5.3-Flash'],
   });
   // 降级通道自己也在限流
   bot.fallback._fetch = async () => json({ message: 'rate limited' }, 429);
@@ -157,12 +178,11 @@ test('限流降级：降级也失败 → 抛回原错误，走冷却流程（消
 test('降级补记：恢复后的下一轮上下文带 <降级补记>，且只带一次', async () => {
   const { fetchImpl, streams } = createNormalGLMFetch();
   const bot = new XCAIBot({
-    chatglmRefreshToken: 'REFRESH-1', model: 'glm-5.4', thinking: 'fast',
+    chatglmRefreshToken: 'REFRESH-1', mainProvider: 'chatglm', model: 'glm-5.4', thinking: 'fast',
     persistCredentials: false, storageDir: 'test/.state',
     stateFile: 'test/.state/bot-fallback-3.json',
     fetchImpl, logLevel: 'quiet', batchMs: 0,
-    fallbackBase: 'https://api.deepseek.com', fallbackKey: 'DSKEY',
-    fallbackProvider: 'openai',
+    amdBase: 'https://api.amd.test/v1', amdApiKey: 'AMDKEY', amdFallbackModels: ['GLM-5.3-Flash'],
   });
   bot.fallback._fetch = async () => json({ choices: [{ message: { role: 'assistant', content: '备用答的' } }] });
 
@@ -222,12 +242,11 @@ function createNormalGLMFetch() {
 test('降级特别指令：主轮强制回应（不输出 SILENCE），回声轮保留 SILENCE 规则', async () => {
   const { fetchImpl } = createNormalGLMFetch();
   const bot = new XCAIBot({
-    chatglmRefreshToken: 'REFRESH-1', model: 'glm-5.4', thinking: 'fast',
+    chatglmRefreshToken: 'REFRESH-1', mainProvider: 'chatglm', model: 'glm-5.4', thinking: 'fast',
     persistCredentials: false, storageDir: 'test/.state',
     stateFile: 'test/.state/bot-fallback-4.json',
     fetchImpl, logLevel: 'quiet', batchMs: 0,
-    fallbackBase: 'https://api.deepseek.com', fallbackKey: 'DSKEY',
-    fallbackProvider: 'openai',
+    amdBase: 'https://api.amd.test/v1', amdApiKey: 'AMDKEY', amdFallbackModels: ['GLM-5.3-Flash'],
   });
   bot.fallback._fetch = async () => json({ choices: [{ message: { role: 'assistant', content: '（备用模型回复）在呢' } }] });
   const driver = new DemoDriver();
@@ -240,6 +259,10 @@ test('降级特别指令：主轮强制回应（不输出 SILENCE），回声轮
   const primaryUser = primary.at(-1).content;
   assert.match(primaryUser, /备用通道特别指令/);
   assert.match(primaryUser, /不许输出【SILENCE】/);
+  // 主模型是 GLM 网页版时，降级通道按 AMD 能力画像组装（不声称自带联网）
+  assert.doesNotMatch(primaryUser, /你\*\*自带联网\*\*/);
+  assert.doesNotMatch(primaryUser, /自带联网，不必调工具/);
+  assert.match(primaryUser, /你\*\*没有\*\*联网搜索能力/);
   // 回声轮（allowSilence=true）→ 不要特别指令，SILENCE 规则保留
   const echo = backend.composeFallbackMessages('XCAI：在呢', { history: [], allowSilence: true });
   const echoUser = echo.at(-1).content;

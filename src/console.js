@@ -1,18 +1,21 @@
 /**
- * 本地运行期控制台（零外部依赖：node:http + 原生 HTML/JS）。
+ * 本地运行期控制台（零外部依赖：node:http + 原生 HTML/CSS/JS 静态资源）。
  *
  * 功能：
  *  - 密码登录（XCAI_CONSOLE_PASSWORD，未配置则启动时随机生成并打印在日志）
- *  - 会话列表/消息记录查看、暂停自动回复（人工接管）、手动以机器人身份发消息、
- *    模拟群友消息（注入事件测试）、解除限流、清空群会话记忆、切换本群思考档位
- *  - 配置热修改（白名单字段，落盘 .state/runtime.json）
- *  - 实时日志（SSE）
- *  - state 导出/导入 + 与云端（Render）同步端点：POST /api/state/sync
+ *  - 概览：运行状态 KPI、AMD 模型健康（DeepSeek-V4.1-Flash 默认 / GLM-5.3-Flash 自动降级）、
+ *    共享限流器快照、事件流（SSE）
+ *  - 群聊：真实群名/头像、每群运行态（空闲/思考中/排队/限流/降级/异常/暂停）、消息记录、
+ *    暂停自动回复（人工接管）、手动以机器人身份发消息、模拟群友消息、解除限流、清空记忆、
+ *    按群切换模型/思考档位（ModelPicker，网页通道仅手动）
+ *  - 配置：由 config-schema.js 驱动渲染、校验与热保存（白名单字段落盘 .state/runtime.json），
+ *    环境/凭证只读且密钥脱敏
+ *  - 日志：最近日志 + SSE 实时流；state 导出/导入 + 与云端（Render）同步端点 POST /api/state/sync
  *
+ * 静态 UI 位于 src/console-ui/（index.html / app.css / app.js），由本文件直接托管。
  * 默认只监听 127.0.0.1。要让 Render 连进来需设 XCAI_CONSOLE_HOST=0.0.0.0 并用隧道/反代暴露，
  * 同时配置 XCAI_STATE_SYNC_TOKEN（同步端点只认这个 token 或控制台登录态）。
  */
-import { qianwenModelLabel } from './qianwen-web.js';
 import http from 'node:http';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -21,11 +24,27 @@ import { fileURLToPath } from 'node:url';
 import { recentLogs, subscribeLogs, preview } from './logger.js';
 import { mergeStates } from './statesync.js';
 import { humanizeMessageContent } from './format.js';
+import {
+  AMD_CATALOG, AMD_DEFAULT_MODEL, AMD_FALLBACK_MODEL, AMD_DEFAULT_BASE,
+  PROVIDERS, PROVIDER_IDS, providerLabel, providerDescriptor, normalizeProviderId,
+  isAutoFallbackProvider, isWebProvider,
+} from './providers.js';
+import { buildConfigView, validateEditablePatch, maskSecret } from './config-schema.js';
+import { migrateState } from './state-migrate.js';
+import { OpenAICompatClient } from './openai-compat.js';
+import { qianwenModelLabel } from './qianwen-web.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const UI_FILE = path.join(__dirname, 'console-ui.html');
+const UI_DIR = path.join(__dirname, 'console-ui');
 const COOKIE = 'xcai_console';
 const BODY_LIMIT = 6 * 1024 * 1024; // 6MB：够导入整个 state
+
+const STATIC_FILES = {
+  '/': ['index.html', 'text/html; charset=utf-8'],
+  '/index.html': ['index.html', 'text/html; charset=utf-8'],
+  '/app.css': ['app.css', 'text/css; charset=utf-8'],
+  '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
+};
 
 function safeEqual(a, b) {
   const x = Buffer.from(String(a ?? ''));
@@ -78,11 +97,55 @@ function readBody(req) {
   });
 }
 
+function mainModelLabel(bot) {
+  const c = bot.config || {};
+  const prov = normalizeProviderId(bot.mainProvider || c.mainProvider, { fallback: 'amd' });
+  if (prov === 'amd') return String(c.model || AMD_DEFAULT_MODEL);
+  if (prov === 'chatglm') return String(c.chatglmModel || PROVIDERS.chatglm.defaultModel);
+  if (prov === 'qianwen-web') return qianwenModelLabel(c.qianwenModel);
+  if (prov === 'yuanbao-web') return 'DeepSeek 思考模式';
+  return String(c.model || AMD_DEFAULT_MODEL);
+}
+
+function modelDescription(model) {
+  const m = String(model || '').toLowerCase();
+  if (m.includes('deepseek')) return 'DeepSeek-V4.1-Flash：默认主模型，响应快、综合最稳，支持视觉与思考档位';
+  if (m.includes('glm')) return 'GLM-5.3-Flash：同 Key 自动降级模型，速度快、支持视觉与思考档位';
+  return 'AMD GPU Cloud 自定义模型';
+}
+
+/** 聚合所有模型的调用统计（概览 KPI 用） */
+function aggregateStats(stats = {}) {
+  const sum = {
+    calls: 0, ok: 0, errors: 0, rateLimits: 0, fallbacks: 0,
+    totalTokens: 0, promptTokens: 0, completionTokens: 0, reasoningTokens: 0,
+    totalLatencyMs: 0, avgLatencyMs: 0, successRate: null, lastLatencyMs: 0,
+  };
+  for (const st of Object.values(stats)) {
+    sum.calls += st.calls || 0;
+    sum.ok += st.ok || 0;
+    sum.errors += st.errors || 0;
+    sum.rateLimits += st.rateLimits || 0;
+    sum.fallbacks += st.fallbacks || 0;
+    sum.totalTokens += st.totalTokens || 0;
+    sum.promptTokens += st.promptTokens || 0;
+    sum.completionTokens += st.completionTokens || 0;
+    sum.reasoningTokens += st.reasoningTokens || 0;
+    sum.totalLatencyMs += st.totalLatencyMs || 0;
+    if ((st.lastSuccessAt || 0) >= 0) sum.lastLatencyMs = Math.max(sum.lastLatencyMs, st.lastLatencyMs || 0);
+  }
+  const done = sum.ok + sum.errors;
+  sum.avgLatencyMs = done ? Math.round(sum.totalLatencyMs / done) : 0;
+  sum.successRate = done ? Math.round((sum.ok / done) * 100) : null;
+  return sum;
+}
+
 export function createConsoleServer({ bot, config = bot.config, logger = bot.log } = {}) {
   const generated = !config.consolePassword;
   const password = String(config.consolePassword || randomBytes(5).toString('hex'));
   const tokens = new Map(); // token -> expiresAt
   const attempts = new Map(); // ip -> { n, resetAt }
+  const sseStreams = new Set(); // 打开的 SSE 连接（close 时统一断开）
   let server = null;
   let port = 0;
 
@@ -106,55 +169,14 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
   }
 
   function configView() {
-    const c = bot.config;
-    return {
-      editable: {
-        echoLimit: c.echoLimit,
-        echoWindowMs: c.echoWindowMs,
-        batchMs: c.batchMs,
-        multiMsgDelayMs: c.multiMsgDelayMs,
-        rateLimitCooldownMs: c.rateLimitCooldownMs,
-        rateLimitMaxCooldownMs: c.rateLimitMaxCooldownMs,
-        guardCooldownMs: c.guardCooldownMs,
-        isNetworking: Boolean(c.isNetworking),
-        thinking: c.thinking,
-        model: c.model,
-        fallbackBase: c.fallbackBase || '',
-        fallbackModels: (c.fallbackModels || []).join(','),
-        fallbackTimeout: c.fallbackTimeout,
-        fallbackKeySet: Boolean(c.fallbackKey),
-      },
-      readonly: {
-        name: c.name,
-        stateFile: c.stateFile,
-        kukeApiBase: c.kukeApiBase,
-        logLevel: c.logLevel,
-        consoleHost: c.consoleHost,
-        consolePort: c.consolePort,
-        consolePasswordSource: generated ? '随机生成（本次启动有效，日志里有）' : '.env / 环境变量',
-        stateSyncUrl: c.stateSyncUrl || '',
-        stateSyncTokenSet: Boolean(c.stateSyncToken),
-        stateSyncIntervalMs: c.stateSyncIntervalMs,
-        mainProvider: bot.mainProvider || 'chatglm',
-        qianwenModel: qianwenModelLabel(c.qianwenModel),
-        qianwenGroupId: c.qianwenGroupId || '',
-        yuanbaoChatModelId: c.yuanbaoChatModelId || 'deep_seek',
-        yuanbaoReady: Boolean(bot.yuanbaoReady),
-        zaiModel: c.zaiModel || 'glm-4.7-flash',
-        zaiBase: c.zaiBase || 'https://api.z.ai/api/paas/v4',
-        zaiReady: Boolean(bot.zaiReady),
-        hy4Model: c.hy4Model || 'Hy4-flash',
-        hy4Base: c.hy4Base || 'https://developer.amd.com.cn/radeon/api/v1',
-        hy4Ready: Boolean(bot.hy4Ready),
-        runtimeConfigFile: path.join(path.dirname(c.stateFile || ''), 'runtime.json'),
-      },
-    };
+    return buildConfigView(bot, { generated });
   }
 
   function sessionIds() {
     const ids = new Set([
       ...bot.sessions.keys(),
       ...Object.keys(bot.state?.sessions || {}),
+      ...Object.keys(bot.state?.groupSettings || {}),
     ]);
     return [...ids].map(String).sort((a, b) => (Number(a) || 0) - (Number(b) || 0) || a.localeCompare(b));
   }
@@ -179,89 +201,319 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
     return out;
   }
 
-  function sessionSummary(id) {
-    const s = bot.sessions.get(id);
-    const saved = bot.state?.sessions?.[id] || {};
-    const gs = bot.getGroupSettings?.(id) || { enabled: true, provider: 'auto', model: '', thinking: '' };
-    const eff = bot.resolveGroupConfig?.(id) || {};
-    const activeProv = s?.backend?.provider || saved.aiProvider || eff.provider || bot.mainProvider || 'chatglm';
-    const activeModel = (activeProv === 'qianwen-web' || activeProv === 'yuanbao-web' || activeProv === 'zai' || activeProv === 'hy4')
-      ? (s?.backend?.model || eff.model || bot.config.model || '')
-      : (s?.backend?.config?.model || eff.model || bot.config.model || '');
-    const liveDialog = typeof s?.backend?.exportDialog === 'function' ? s.backend.exportDialog().length : 0;
-    const slots = platformSlots(id);
-    const activeKey = `${activeProv}|${activeModel}`;
+  function sessionRuntime(s, id) {
+    if (typeof bot.getSessionRuntime === 'function') {
+      try { return bot.getSessionRuntime(s || { id }); } catch { /* 回退最小快照 */ }
+    }
     return {
-      id,
+      state: s?.paused ? 'paused' : s?.processing ? 'thinking' : (s?.pending?.length ? 'queued' : 'idle'),
+      pending: s?.pending?.length || 0, paused: Boolean(s?.paused), processing: Boolean(s?.processing),
+      processingSince: 0, rateLimitedUntil: 0, rateLimitCount: 0, lastLatencyMs: 0, lastSuccessAt: 0,
+      lastError: '', lastErrorAt: 0, lastProvider: s?.backend?.provider || '', lastModelUsed: '',
+      lastFallback: false, fallbackActive: false, fallbackCount: 0, lastFallbackInfo: null,
+      tokens: { prompt: 0, completion: 0, reasoning: 0, total: 0 }, lastTokens: null,
+    };
+  }
+
+  function sessionSummary(id) {
+    const cid = String(id);
+    const s = bot.sessions.get(cid);
+    const saved = bot.state?.sessions?.[cid] || {};
+    const gs = bot.getGroupSettings?.(cid) || { enabled: true, provider: 'auto', model: '', thinking: '' };
+    const eff = bot.resolveGroupConfig?.(cid) || {
+      provider: normalizeProviderId(bot.mainProvider, { fallback: 'amd' }),
+      model: mainModelLabel(bot), thinking: bot.config?.thinking || 'fast',
+    };
+    const activeProv = normalizeProviderId(s?.backend?.provider || saved.aiProvider || eff.provider || bot.mainProvider, { fallback: 'amd' });
+    const activeModel = s
+      ? (bot._backendModel?.(s.backend) || eff.model || '')
+      : (eff.model || saved.aiModel || '');
+    const liveDialog = typeof s?.backend?.exportDialog === 'function' ? s.backend.exportDialog().length : 0;
+    const slots = platformSlots(cid);
+    const activeKey = `${activeProv}|${activeModel}`;
+    const runtime = sessionRuntime(s, cid);
+    const profile = bot.groups?.get?.(cid) || {};
+    const title = profile.title || saved.title || '';
+    const avatarUrl = profile.avatarUrl || saved.avatarUrl || '';
+    const conversationId = activeProv === 'amd' ? ''
+      : (s?.backend?.conversationId
+        || (activeProv === 'qianwen-web' ? saved.qianwenSessionId
+          : activeProv === 'yuanbao-web' ? saved.yuanbaoConversationId : saved.glmConversationId) || '');
+    const fbReplies = bot._fallbackReplies?.get?.(cid) || [];
+    return {
+      id: cid,
       loaded: Boolean(s),
       enabled: gs.enabled,
       paused: Boolean(s?.paused),
       processing: Boolean(s?.processing),
-      pending: s?.pending?.length || 0,
+      pending: runtime.pending,
       pendingItems: (s?.pending || []).slice(-20).map((p) => ({
         sender: p.sender_display_name || p.sender?.nickname || '?',
         content: preview(humanizeMessageContent(p), 200),
         echo: Boolean(p._echo),
         system: Boolean(p._systemEvent),
       })),
-      thinking: eff.thinking || s?.thinkingLevel?.() || gs.thinking || saved.thinking || bot.config.thinking || '',
-      role: bot._roles?.get(id) || 'unknown',
+      thinking: eff.thinking || s?.thinkingLevel?.() || gs.thinking || saved.thinking || bot.config.thinking || 'fast',
+      role: bot._roles?.get(cid) || 'unknown',
       provider: activeProv,
-      providerLabel: activeProv === 'qianwen-web' ? '千问' : activeProv === 'yuanbao-web' ? '元宝' : activeProv === 'zai' ? 'Z.AI' : activeProv === 'hy4' ? 'Hy4' : 'GLM',
+      providerLabel: providerLabel(activeProv),
       model: activeModel,
-      conversationId: (activeProv === 'zai' || activeProv === 'hy4') ? ''
-        : (s?.backend?.conversationId
-          || (activeProv === 'qianwen-web' ? saved.qianwenSessionId
-            : activeProv === 'yuanbao-web' ? saved.yuanbaoConversationId : saved.glmConversationId) || ''),
+      isGroup: profile.isGroup !== false,
+      title,
+      avatarUrl,
+      description: profile.description || '',
+      memberCount: profile.memberCount || Number(saved.memberCount) || 0,
+      conversationId,
       glmId: s?.backend?.conversationId || saved.glmConversationId || saved.qianwenSessionId || saved.yuanbaoConversationId || '',
       dialogCount: liveDialog || (slots[activeKey]?.dialogCount ?? 0),
       platformSlots: slots,
       settings: { enabled: gs.enabled, provider: gs.provider, model: gs.model, thinking: gs.thinking },
-      effective: { provider: eff.provider || activeProv, model: eff.model || activeModel, thinking: eff.thinking || '' },
-      rateLimitedUntil: s?._rateLimitedUntil || 0,
+      effective: {
+        provider: normalizeProviderId(eff.provider || activeProv, { fallback: 'amd' }),
+        model: eff.model || activeModel,
+        thinking: eff.thinking || '',
+      },
+      runtime,
+      state: runtime.state,
+      rateLimitedUntil: runtime.rateLimitedUntil,
       rlCount: s?._rlCount || 0,
       chainCount: s?.chain?.count || 0,
       messageCount: s?.messageCount ?? saved.messageCount ?? 0,
-      welcomed: Boolean(bot._welcomed?.has(id) || bot.state?.welcomed?.[id]),
+      welcomed: Boolean(bot._welcomed?.has(cid) || bot.state?.welcomed?.[cid]),
+      fallbackReplies: fbReplies.map((x) => ({ ...x })),
     };
   }
 
+  /** 统一模型目录（ModelPicker 用）：AMD 双模型 + 网页通道（仅手动）+ 跟随全局 */
   function modelCatalog() {
-    const c = bot.config;
-    const cMain = bot.mainProvider === 'qianwen-web'
-      ? `千问 ${qianwenModelLabel(c.qianwenModel)}`
-      : bot.mainProvider === 'yuanbao-web'
-        ? '元宝 DeepSeek思考'
-        : bot.mainProvider === 'zai'
-          ? `Z.AI ${c.zaiModel || 'glm-4.7-flash'}`
-          : bot.mainProvider === 'hy4'
-            ? `Hy4 ${c.hy4Model || 'Hy4-flash'}`
-            : `GLM ${c.model}`;
-    const list = [
-      { key: 'auto|', provider: 'auto', model: '', label: `跟随全局（${cMain}）` },
-      { key: 'qianwen-web|tongyi-qwen38-flash-model', provider: 'qianwen-web', model: 'tongyi-qwen38-flash-model', label: '千问 · Qwen3.8-Flash' },
-    ];
-    if (bot.zaiReady) {
-      const zm = c.zaiModel || 'glm-4.7-flash';
-      list.push({ key: `zai|${zm}`, provider: 'zai', model: zm, label: `Z.AI · ${zm}（免费）` });
+    const c = bot.config || {};
+    const mainProv = normalizeProviderId(bot.mainProvider || c.mainProvider, { fallback: 'amd' });
+    const amdModel = String(c.model || AMD_DEFAULT_MODEL);
+    const fbConfigured = (Array.isArray(c.amdFallbackModels) && c.amdFallbackModels.length)
+      ? c.amdFallbackModels : [AMD_FALLBACK_MODEL];
+    const out = [];
+
+    out.push({
+      key: 'auto|',
+      provider: 'auto',
+      model: '',
+      label: `跟随全局 · ${providerLabel(mainProv, true)} ${mainModelLabel(bot)}`,
+      shortLabel: '跟随全局',
+      group: 'auto',
+      groupLabel: '全局默认',
+      tags: ['默认'],
+      ready: true,
+      disabled: false,
+      disabledReason: '',
+      role: 'default',
+      kind: 'default',
+      autoFallback: false,
+      vision: true,
+      description: '跟随配置页里的全局主通道与主模型；修改全局模型后该群自动切换',
+    });
+
+    // AMD 模型：本轮目录只有 DeepSeek-V4.1-Flash（默认）与 GLM-5.3-Flash（自动降级）；
+    // 若配置里写了目录外的 AMD 模型也一并展示（避免当前选择不可见）
+    const amdEntries = [...AMD_CATALOG];
+    for (const m of [amdModel, ...fbConfigured]) {
+      if (m && !amdEntries.includes(m)) amdEntries.push(m);
     }
-    if (bot.hy4Ready) {
-      const hm = c.hy4Model || 'Hy4-flash';
-      list.push({ key: `hy4|${hm}`, provider: 'hy4', model: hm, label: `AMD · ${hm}` });
+    for (const m of amdEntries) {
+      const isMain = m === amdModel;
+      const isFb = !isMain && (fbConfigured.includes(m) || m === AMD_FALLBACK_MODEL);
+      const tags = [];
+      if (isMain) tags.push('默认');
+      if (isFb) tags.push('自动降级');
+      tags.push('视觉', '思考');
+      if (!bot.amdReady) tags.push('需配置 Key');
+      out.push({
+        key: `amd|${m}`,
+        provider: 'amd',
+        model: m,
+        label: `AMD · ${m}`,
+        shortLabel: m,
+        group: 'amd',
+        groupLabel: 'AMD GPU Cloud',
+        tags,
+        ready: Boolean(bot.amdReady),
+        disabled: !bot.amdReady,
+        disabledReason: bot.amdReady ? '' : '未配置 XCAI_AMD_API_KEY',
+        role: isMain ? 'default' : isFb ? 'fallback' : 'manual',
+        kind: 'api',
+        autoFallback: isFb,
+        vision: true,
+        description: modelDescription(m),
+      });
     }
-    if (bot.yuanbaoReady) {
-      list.push({ key: `yuanbao-web|${c.yuanbaoChatModelId || 'deep_seek'}`, provider: 'yuanbao-web', model: c.yuanbaoChatModelId || 'deep_seek', label: '元宝 · DeepSeek思考' });
-    }
-    list.push({ key: `chatglm|${c.model || 'glm-5.4'}`, provider: 'chatglm', model: c.model || 'glm-5.4', label: `GLM · ${c.model || 'glm-5.4'}` });
-    return list;
+
+    // 网页通道：只在控制台按群手动选择，绝不参与自动降级
+    const glmModel = String(c.chatglmModel || PROVIDERS.chatglm.defaultModel);
+    out.push({
+      key: `chatglm|${glmModel}`,
+      provider: 'chatglm',
+      model: glmModel,
+      label: `GLM 网页版 · ${glmModel}`,
+      shortLabel: 'GLM 网页版',
+      group: 'web',
+      groupLabel: '网页通道（仅手动）',
+      tags: ['仅手动', '视觉', ...(c.chatglmNetworking !== false ? ['联网'] : []), ...(bot.chatglmReady ? [] : ['需配置 Key'])],
+      ready: Boolean(bot.chatglmReady),
+      disabled: !bot.chatglmReady,
+      disabledReason: bot.chatglmReady ? '' : '未配置 CHATGLM_REFRESH_TOKEN',
+      role: 'manual',
+      kind: 'web',
+      autoFallback: false,
+      vision: true,
+      description: 'chatglm.cn 网页版通道：自带联网搜索（按配置开关），有凭证池与对话会话',
+    });
+
+    out.push({
+      key: 'qianwen-web|tongyi-qwen38-flash-model',
+      provider: 'qianwen-web',
+      model: 'tongyi-qwen38-flash-model',
+      label: '千问国内版 · Qwen3.8-Flash',
+      shortLabel: '千问',
+      group: 'web',
+      groupLabel: '网页通道（仅手动）',
+      tags: ['仅手动', '视觉', ...(bot.qianwenReady ? [] : ['需配置 Key'])],
+      ready: Boolean(bot.qianwenReady),
+      disabled: !bot.qianwenReady,
+      disabledReason: bot.qianwenReady ? '' : '未登录千问：npm run qianwen:login',
+      role: 'manual',
+      kind: 'web',
+      autoFallback: false,
+      vision: true,
+      description: 'qianwen.com 国内版：Cookie + XSRF 鉴权，仅支持控制台按群手动选择',
+    });
+
+    const ybModel = String(c.yuanbaoChatModelId || 'deep_seek');
+    out.push({
+      key: `yuanbao-web|${ybModel}`,
+      provider: 'yuanbao-web',
+      model: ybModel,
+      label: '腾讯元宝 · DeepSeek 思考',
+      shortLabel: '元宝',
+      group: 'web',
+      groupLabel: '网页通道（仅手动）',
+      tags: ['仅手动', '视觉', '思考', ...(bot.yuanbaoReady ? [] : ['需配置 Key'])],
+      ready: Boolean(bot.yuanbaoReady),
+      disabled: !bot.yuanbaoReady,
+      disabledReason: bot.yuanbaoReady ? '' : '未登录元宝：npm run yuanbao:login',
+      role: 'manual',
+      kind: 'web',
+      autoFallback: false,
+      vision: true,
+      description: 'yuanbao.tencent.com：DeepSeek 思考模式，仅支持控制台按群手动选择',
+    });
+
+    return out;
+  }
+
+  function limiterSnapshot() {
+    try { return bot.amdLimiter?.snapshot?.() || null; } catch { return null; }
+  }
+
+  function modelsPayload() {
+    const c = bot.config || {};
+    const mainProv = normalizeProviderId(bot.mainProvider || c.mainProvider, { fallback: 'amd' });
+    return {
+      ok: true,
+      now: Date.now(),
+      main: { provider: mainProv, model: mainModelLabel(bot), thinking: c.thinking || 'fast' },
+      amdCatalog: [...AMD_CATALOG],
+      models: modelCatalog(),
+      providers: PROVIDER_IDS.map((id) => {
+        const p = PROVIDERS[id];
+        return {
+          id: p.id, label: p.label, shortLabel: p.shortLabel, kind: p.kind,
+          autoFallback: p.autoFallback, vision: p.vision, builtinNetworking: p.builtinNetworking,
+          stateful: p.stateful, manualOnly: Boolean(p.manualOnly),
+          defaultModel: p.defaultModel, models: [...p.models], fallbackModels: [...p.fallbackModels],
+          keyEnv: p.keyEnv, keyHint: p.keyHint, baseEnv: p.baseEnv || '', defaultBase: p.defaultBase || '',
+          ready: id === 'amd' ? Boolean(bot.amdReady)
+            : id === 'chatglm' ? Boolean(bot.chatglmReady)
+              : id === 'qianwen-web' ? Boolean(bot.qianwenReady)
+                : id === 'yuanbao-web' ? Boolean(bot.yuanbaoReady) : false,
+        };
+      }),
+      fallback: bot.fallback ? {
+        enabled: true, available: Boolean(bot.fallback.available), provider: 'amd',
+        models: [...bot.fallback.models], lastModelUsed: bot.fallback.lastModelUsed || '',
+      } : {
+        enabled: false, available: false, provider: 'amd',
+        models: (Array.isArray(c.amdFallbackModels) ? c.amdFallbackModels : [AMD_FALLBACK_MODEL])
+          .filter((m) => !(mainProv === 'amd' && m === (c.model || AMD_DEFAULT_MODEL))),
+      },
+      limiter: limiterSnapshot(),
+    };
   }
 
   function statusPayload() {
     const d = bot.driver;
+    const c = bot.config || {};
     const stateSessions = bot.state?.sessions || {};
+    const ids = sessionIds();
+    const sessions = ids.map(sessionSummary);
+    // 群资料过期时后台惰性刷新（不阻塞状态接口；下次轮询就能看到真实群名/头像）
+    if (bot.groups?.refreshMany && d) {
+      try { bot.groups.refreshMany(ids, { concurrency: 2 }).catch(() => {}); } catch { /* 忽略 */ }
+    }
+    const mainProv = normalizeProviderId(bot.mainProvider || c.mainProvider, { fallback: 'amd' });
+    const stats = bot.getModelStats?.() || {};
+    const totals = aggregateStats(stats);
+    const limiter = limiterSnapshot();
+    const fbConfigured = (Array.isArray(c.amdFallbackModels) && c.amdFallbackModels.length)
+      ? [...c.amdFallbackModels] : [AMD_FALLBACK_MODEL];
+    const fb = bot.fallback ? {
+      enabled: true,
+      available: Boolean(bot.fallback.available),
+      provider: 'amd',
+      base: bot.fallback.base || '',
+      models: [...(bot.fallback.models || [])],
+      lastModelUsed: bot.fallback.lastModelUsed || '',
+      disabledUntil: bot.fallback.disabledUntil || 0,
+      count: bot._fallbackCount || 0,
+      lastFallback: bot._lastFallback || null,
+      pausedUntil: limiter?.pausedUntil || 0,
+      pauseRemainingMs: limiter?.pauseRemainingMs || 0,
+    } : {
+      enabled: false,
+      available: false,
+      provider: 'amd',
+      base: '',
+      models: [],
+      configuredModels: fbConfigured,
+      lastModelUsed: '',
+      disabledUntil: 0,
+      count: bot._fallbackCount || 0,
+      lastFallback: bot._lastFallback || null,
+      pausedUntil: limiter?.pausedUntil || 0,
+      pauseRemainingMs: limiter?.pauseRemainingMs || 0,
+    };
+    const activeStates = new Set(['thinking', 'queued', 'fallback', 'rate-limited']);
+    const online = sessions.filter((s) => s.loaded).length;
+    const busy = sessions.filter((s) => activeStates.has(s.runtime?.state)).length;
+    const pausedCount = sessions.filter((s) => s.runtime?.state === 'paused' || s.paused).length;
+    const startedAt = bot._startedAt || (Date.now() - Math.round(process.uptime() * 1000));
+    const overview = {
+      startedAt,
+      uptimeSec: Math.max(0, Math.round((Date.now() - startedAt) / 1000)),
+      main: { provider: mainProv, providerLabel: providerLabel(mainProv, true), model: mainModelLabel(bot), thinking: c.thinking || 'fast' },
+      amd: {
+        ready: Boolean(bot.amdReady), base: c.amdBase || AMD_DEFAULT_BASE,
+        model: c.model || AMD_DEFAULT_MODEL, fallbackModels: fbConfigured,
+        timeout: c.amdTimeout, concurrency: c.amdConcurrency, minIntervalMs: c.amdMinIntervalMs, maxRetries: c.amdMaxRetries,
+      },
+      fallback: { enabled: fb.enabled, available: fb.available, models: fb.models, count: fb.count, lastFallback: fb.lastFallback },
+      sessions: { total: sessions.length, loaded: online, busy, paused: pausedCount },
+      calls: totals,
+      limiter,
+      tokens: { total: totals.totalTokens, prompt: totals.promptTokens, completion: totals.completionTokens, reasoning: totals.reasoningTokens },
+    };
     return {
       ok: true,
-      name: bot.config.name,
+      schema: 2,
+      name: c.name,
       uptime: Math.round(process.uptime()),
       now: Date.now(),
       driver: {
@@ -273,34 +525,30 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
         reconnects: d?.reconnects ?? d?._reconnects ?? 0,
         authDead: Boolean(d?._authDead),
       },
-      provider: bot.mainProvider || 'chatglm',
-      providerLabel: bot.mainProvider === 'qianwen-web' ? '千问国内版' : bot.mainProvider === 'yuanbao-web' ? '腾讯元宝' : bot.mainProvider === 'zai' ? 'Z.AI 开放平台' : bot.mainProvider === 'hy4' ? 'AMD GPU Cloud' : 'GLM',
-      model: bot.mainProvider === 'qianwen-web' ? qianwenModelLabel(bot.config.qianwenModel)
-        : bot.mainProvider === 'yuanbao-web' ? 'DeepSeek 思考模式'
-          : bot.mainProvider === 'zai' ? (bot.config.zaiModel || 'glm-4.7-flash')
-            : bot.mainProvider === 'hy4' ? (bot.config.hy4Model || 'Hy4-flash') : bot.config.model,
-      thinking: bot.config.thinking,
-      fallback: bot.fallback
-        ? {
-          enabled: true, available: bot.fallback.available,
-          provider: bot.fallback.providers ? 'chain' : (bot.fallback.provider || bot.fallback.constructor?.name || 'client'),
-          base: bot.fallback.base || '', models: bot.fallback.models || [],
-          lastModelUsed: bot.fallback.lastModelUsed || '',
-        }
-        : { enabled: false, available: false, models: [] },
-      modelCatalog: modelCatalog(),
-      sessions: sessionIds().map(sessionSummary),
+      provider: mainProv,
+      providerLabel: providerLabel(mainProv, true),
+      model: mainModelLabel(bot),
+      thinking: c.thinking || 'fast',
+      overview,
+      fallback: fb,
+      limiter,
+      modelStats: stats,
+      models: modelCatalog(),
+      modelCatalog: modelCatalog(), // 兼容旧字段
+      sessions,
+      events: typeof bot.getEvents === 'function' ? bot.getEvents(40) : [],
       state: {
-        file: bot.config.stateFile,
+        file: c.stateFile,
+        schemaVersion: bot.state?.schemaVersion || 2,
         savedSessions: Object.keys(stateSessions).length,
         welcomedCount: Object.keys(bot.state?.welcomed || {}).length,
         updatedAt: bot.state?.updatedAt || '',
         syncEnabled: Boolean(bot._syncConfigured?.()),
         syncMode: bot.syncMode?.() || 'none',
         syncUrl: bot.syncMode?.() === 'github'
-          ? (`GitHub Gist ${bot.config.stateGhGist || '(首次推送自动创建)'}`)
-          : (bot.config.stateSyncUrl || ''),
-        syncIntervalMs: bot.config.stateSyncIntervalMs,
+          ? (`GitHub Gist ${c.stateGhGist || '(首次推送自动创建)'}`)
+          : (c.stateSyncUrl || ''),
+        syncIntervalMs: c.stateSyncIntervalMs,
       },
       config: configView(),
       console: { passwordGenerated: generated },
@@ -319,11 +567,116 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
 
   function summaryOfState(st) {
     return {
+      schemaVersion: st?.schemaVersion ?? null,
       sessions: Object.keys(st?.sessions || {}).length,
       welcomed: Object.keys(st?.welcomed || {}).length,
       lastIds: Object.keys(st?.lastIds || {}).length,
+      groupSettings: Object.keys(st?.groupSettings || {}).length,
       updatedAt: st?.updatedAt || '',
     };
+  }
+
+  /** 某个消息是否是降级模型回复（_fallbackReplies 里时间相近 + 文本前缀吻合） */
+  function fallbackFlagForMessage(cid, msg, isMe) {
+    if (!isMe) return null;
+    const list = bot._fallbackReplies?.get?.(String(cid));
+    if (!Array.isArray(list) || !list.length) return null;
+    const text = String(humanizeMessageContent(msg) || '').replace(/\s+/g, ' ').trim();
+    const msgAt = msg.created_at ? Date.parse(msg.created_at) : 0;
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const fb = list[i];
+      if (!fb) continue;
+      const fbText = String(fb.text || '').replace(/\s+/g, ' ').trim();
+      const sameText = text && fbText && (text.startsWith(fbText.slice(0, 24)) || fbText.startsWith(text.slice(0, 24)));
+      const closeTime = msgAt && fb.at ? Math.abs(msgAt - fb.at) <= 180000 : false;
+      if (sameText || closeTime) return { model: fb.model || '', at: fb.at || 0 };
+    }
+    return null;
+  }
+
+  async function testProvider(id, body = {}) {
+    const pid = normalizeProviderId(id, { fallback: '' });
+    if (!pid) return { status: 400, payload: { ok: false, error: `未知提供方：${id}` } };
+    if (pid === 'amd') {
+      const c = bot.config || {};
+      if (!bot.amdReady) {
+        return { status: 200, payload: { ok: false, provider: 'amd', ready: false, error: '未配置 XCAI_AMD_API_KEY' } };
+      }
+      const model = String(body?.model || '').trim() || String(c.model || AMD_DEFAULT_MODEL);
+      const client = new OpenAICompatClient({
+        apiKey: c.amdApiKey,
+        base: c.amdBase || AMD_DEFAULT_BASE,
+        models: [model],
+        timeout: Math.min(30000, Math.max(1000, Number(c.amdTimeout) || 120000)),
+        maxRetries: 0,
+        fetchImpl: c.fetchImpl,
+        limiter: bot.amdLimiter,
+        limiterKey: 'amd-test',
+        name: 'AMD 测试',
+        log: (...a) => log('info', ...a),
+      });
+      const t0 = Date.now();
+      try {
+        const reply = await client.chat([{ role: 'user', content: '只回复两个字：正常' }], {
+          model, maxTokens: 48, thinking: 'fast',
+        });
+        const latencyMs = Date.now() - t0;
+        log('info', `控制台测试 AMD ${model} 成功 · ${latencyMs}ms`);
+        return {
+          status: 200,
+          payload: {
+            ok: true, provider: 'amd', model, ready: true, latencyMs,
+            reply: preview(String(reply || ''), 80), usage: client.lastUsage || null,
+          },
+        };
+      } catch (e) {
+        const latencyMs = Date.now() - t0;
+        log('warn', `控制台测试 AMD ${model} 失败：${preview(String(e.message || e), 120)}`);
+        return {
+          status: 200,
+          payload: {
+            ok: false, provider: 'amd', model, ready: true, latencyMs,
+            error: String(e.message || e), code: e.code || 'api',
+            retryAfterMs: Number(e.retryAfterMs) || 0,
+          },
+        };
+      }
+    }
+    // 网页通道：只做凭证就绪检查，不触发上游调用，也绝不回传密钥明文
+    const c = bot.config || {};
+    if (pid === 'chatglm') {
+      const ready = Boolean(bot.chatglmReady);
+      return {
+        status: 200,
+        payload: {
+          ok: ready, provider: 'chatglm', ready, kind: 'web',
+          note: ready
+            ? `已配置 GLM 网页凭证（${c.chatglmModel || PROVIDERS.chatglm.defaultModel}，联网${c.chatglmNetworking !== false ? '开启' : '关闭'}）`
+            : '未配置 CHATGLM_REFRESH_TOKEN / CHATGLM_COOKIE_STRING',
+        },
+      };
+    }
+    if (pid === 'qianwen-web') {
+      const ready = Boolean(bot.qianwenReady);
+      return {
+        status: 200,
+        payload: {
+          ok: ready, provider: 'qianwen-web', ready, kind: 'web',
+          note: ready ? `已配置千问国内版凭证（${qianwenModelLabel(c.qianwenModel)}）` : '未登录千问：运行 npm run qianwen:login',
+        },
+      };
+    }
+    if (pid === 'yuanbao-web') {
+      const ready = Boolean(bot.yuanbaoReady);
+      return {
+        status: 200,
+        payload: {
+          ok: ready, provider: 'yuanbao-web', ready, kind: 'web',
+          note: ready ? '已配置腾讯元宝凭证（DeepSeek 思考模式）' : '未登录元宝：运行 npm run yuanbao:login',
+        },
+      };
+    }
+    return { status: 400, payload: { ok: false, error: '自动降级不是独立提供方，只使用 AMD 模型' } };
   }
 
   async function handleLogin(req, res) {
@@ -354,16 +707,61 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
     });
   }
 
+  function openSse(req, res, initialLines = []) {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    res.write(': connected\n\n');
+    for (const line of initialLines) {
+      try { res.write(line); } catch { /* 连接已断 */ }
+    }
+    const entry = {
+      res,
+      end() { try { res.end(); } catch { /* 忽略 */ } },
+    };
+    sseStreams.add(entry);
+    const cleanup = () => {
+      sseStreams.delete(entry);
+      clearInterval(hb);
+      unsub?.();
+    };
+    const hb = setInterval(() => { try { res.write(': ping\n\n'); } catch { /* 忽略 */ } }, 15000);
+    hb.unref?.();
+    let unsub = null;
+    res.on('close', cleanup);
+    req.on('close', () => { /* 由 res close 统一清理 */ });
+    return {
+      entry,
+      send(obj) { try { res.write(`data: ${JSON.stringify(obj)}\n\n`); } catch { /* 忽略 */ } },
+      setUnsub(fn) { unsub = fn; },
+      cleanup,
+    };
+  }
+
   async function handleRequest(req, res) {
     const url = new URL(req.url, 'http://localhost');
     const pathname = url.pathname;
     const method = req.method || 'GET';
 
     // ---- 无需登录的静态/登录端点 ----
-    if (method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
-      const html = readFileSync(UI_FILE, 'utf8');
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-      res.end(html);
+    if (method === 'GET' && STATIC_FILES[pathname]) {
+      const [file, type] = STATIC_FILES[pathname];
+      try {
+        const body = readFileSync(path.join(UI_DIR, file));
+        res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'no-store' });
+        res.end(body);
+      } catch {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('console ui asset missing');
+      }
+      return;
+    }
+    if (method === 'GET' && pathname === '/favicon.ico') {
+      res.writeHead(204);
+      res.end();
       return;
     }
     if (method === 'POST' && pathname === '/api/login') return handleLogin(req, res);
@@ -395,6 +793,26 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
       return sendJson(res, 200, statusPayload());
     }
 
+    if (method === 'GET' && pathname === '/api/models') {
+      return sendJson(res, 200, modelsPayload());
+    }
+
+    if (method === 'GET' && pathname === '/api/events') {
+      const limit = Number(url.searchParams.get('limit') || 100);
+      const events = typeof bot.getEvents === 'function' ? bot.getEvents(limit) : [];
+      return sendJson(res, 200, { ok: true, events });
+    }
+
+    if (method === 'GET' && pathname === '/api/events/stream') {
+      const sse = openSse(req, res);
+      const recent = typeof bot.getEvents === 'function' ? bot.getEvents(30) : [];
+      for (const ev of recent) sse.send(ev);
+      if (typeof bot.onEvent === 'function') {
+        sse.setUnsub(bot.onEvent((ev) => sse.send(ev)));
+      }
+      return;
+    }
+
     if (method === 'GET' && pathname === '/api/config') {
       return sendJson(res, 200, { ok: true, ...configView() });
     }
@@ -402,8 +820,22 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
     if (method === 'PATCH' && pathname === '/api/config') {
       let body;
       try { body = await readBody(req); } catch (e) { return sendJson(res, e.status || 400, { ok: false, error: e.message }); }
+      const raw = body && typeof body === 'object' && !Array.isArray(body) ? { ...body } : {};
+      // 兼容旧字段名：isNetworking → chatglmNetworking
+      if (raw.isNetworking !== undefined && raw.chatglmNetworking === undefined) {
+        raw.chatglmNetworking = raw.isNetworking;
+        delete raw.isNetworking;
+      }
+      const checked = validateEditablePatch(raw);
+      if (!checked.ok) {
+        return sendJson(res, 400, {
+          ok: false,
+          error: `配置校验失败：${Object.values(checked.errors)[0] || '非法值'}`,
+          errors: checked.errors,
+        });
+      }
       try {
-        const applied = await bot.applyRuntimeConfig(body || {});
+        const applied = await bot.applyRuntimeConfig(checked.patch);
         log('info', `控制台修改配置：${Object.keys(applied).join(', ') || '（无变更）'}`);
         return sendJson(res, 200, { ok: true, applied, ...configView(), status: statusPayload() });
       } catch (e) {
@@ -423,7 +855,7 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
       if (!incoming || typeof incoming !== 'object') return sendJson(res, 400, { ok: false, error: '缺少 state 对象' });
       const mode = body.mode === 'replace' ? 'replace' : 'merge';
       const next = mode === 'replace'
-        ? { ...incoming, promptHash: bot.promptHash }
+        ? { ...migrateState(incoming), promptHash: bot.promptHash }
         : mergeStates(bot.state || {}, incoming);
       bot.applyMergedState(next, { save: false });
       await bot.saveState();
@@ -446,26 +878,24 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
       return sendJson(res, 200, { ok: true });
     }
 
+    // ---- 提供方测试：POST /api/providers/:id/test ----
+    const pm = pathname.match(/^\/api\/providers\/([^/]+)\/test$/);
+    if (pm && method === 'POST') {
+      let body;
+      try { body = await readBody(req); } catch (e) { return sendJson(res, e.status || 400, { ok: false, error: e.message }); }
+      const { status, payload } = await testProvider(decodeURIComponent(pm[1]), body || {});
+      return sendJson(res, status, payload);
+    }
+
     if (method === 'GET' && pathname === '/api/logs') {
       const limit = Number(url.searchParams.get('limit') || 200);
       return sendJson(res, 200, { ok: true, logs: recentLogs(limit) });
     }
 
     if (method === 'GET' && pathname === '/api/logs/stream') {
-      res.writeHead(200, {
-        'Content-Type': 'text/event-stream; charset=utf-8',
-        'Cache-Control': 'no-cache, no-transform',
-        Connection: 'keep-alive',
-        'X-Accel-Buffering': 'no',
-      });
-      res.write(': connected\n\n');
-      for (const e of recentLogs(120)) res.write(`data: ${JSON.stringify(e)}\n\n`);
-      const unsub = subscribeLogs((e) => {
-        try { res.write(`data: ${JSON.stringify(e)}\n\n`); } catch { /* 连接已断 */ }
-      });
-      const hb = setInterval(() => { try { res.write(': ping\n\n'); } catch {} }, 15000);
-      hb.unref?.();
-      req.on('close', () => { clearInterval(hb); unsub(); });
+      const sse = openSse(req, res);
+      for (const e of recentLogs(120)) sse.send(e);
+      sse.setUnsub(subscribeLogs((e) => sse.send(e)));
       return;
     }
 
@@ -476,13 +906,43 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
       const action = m[2];
 
       if (action === 'info' && method === 'GET') {
-        // 群资料 + 成员列表：给控制台仿 KukeChat 的右侧「群公告 / 群成员」面板用
+        // 群资料 + 成员列表 + 运行期详情：给控制台右侧抽屉用
         let context = null;
         let members = [];
         let title = '';
+        let avatarUrl = '';
         try { context = await bot.driver?.getConversationContext?.(cid) ?? null; } catch { /* 忽略 */ }
+        if (context) {
+          try { bot.groups?.updateFromContext?.(cid, context); } catch { /* 忽略 */ }
+        }
         try { title = context?.title || (await bot.driver?.getGroupTitle?.(cid)) || ''; } catch { /* 忽略 */ }
+        try {
+          if (!avatarUrl && typeof bot.driver?.getConversation === 'function') {
+            const raw = await bot.driver.getConversation(cid);
+            avatarUrl = raw?.avatar_url || raw?.avatarUrl || raw?.avatar || raw?.icon || '';
+          }
+        } catch { /* 忽略 */ }
         try { members = (await bot.driver?.getMembers?.(cid)) || []; } catch { /* 忽略 */ }
+        if (title || avatarUrl || context) {
+          try {
+            bot.groups?.updateFromContext?.(cid, {
+              ...(context || {}), title: title || context?.title || '', avatarUrl: avatarUrl || context?.avatarUrl || '',
+              memberCount: context?.memberCount ?? context?.member_count,
+            });
+          } catch { /* 忽略 */ }
+        }
+        const profile = bot.groups?.get?.(cid) || {};
+        title = profile.title || title;
+        avatarUrl = profile.avatarUrl || avatarUrl;
+        // 群资料（群名/头像/人数）写进 state.sessions，群资料文件丢失后仍能展示
+        if (title || avatarUrl) {
+          try {
+            const saved = bot.state?.sessions?.[cid] || (bot.state.sessions[cid] = {});
+            if (title) saved.title = title;
+            if (avatarUrl) saved.avatarUrl = avatarUrl;
+            if (profile.memberCount) saved.memberCount = profile.memberCount;
+          } catch { /* 忽略 */ }
+        }
         const meId = bot.driver?.botUserId;
         const norm = (Array.isArray(members) ? members : []).map((x) => {
           const u = x.user || x;
@@ -500,13 +960,21 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
             avatar: u.avatar_url || u.avatar || '',
           };
         });
+        const summary = sessionSummary(cid);
         return sendJson(res, 200, {
           ok: true,
           id: cid,
           title: title || '',
+          avatarUrl: avatarUrl || '',
+          description: profile.description || context?.description || '',
+          isGroup: profile.isGroup !== false,
           context: context || {},
           members: norm,
-          memberCount: norm.length || context?.memberCount || 0,
+          memberCount: norm.length || profile.memberCount || context?.memberCount || summary.memberCount || 0,
+          session: summary,
+          runtime: summary.runtime,
+          platformSlots: summary.platformSlots,
+          fallbackReplies: summary.fallbackReplies,
         });
       }
 
@@ -519,21 +987,28 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
           return sendJson(res, 502, { ok: false, error: `拉消息失败: ${e.message}` });
         }
         const myId = bot.driver?.botUserId;
-        const list = (Array.isArray(msgs) ? msgs : []).map((x) => ({
-          id: x.id,
-          sender: x.sender_display_name || x.sender?.nickname || `用户${x.sender_id ?? '?'}`,
-          sender_id: x.sender_id ?? x.sender?.id ?? null,
-          isMe: myId != null && Number(x.sender_id) === Number(myId),
-          content: x._systemEvent ? String(x.content || '') : humanizeMessageContent(x),
-          raw: x.type === 'image' ? String(x.content || '') : undefined,
-          type: x.type || 'text',
-          created_at: x.created_at || '',
-          sender_title: x.sender_title || '',
-          sender_level: x.sender_level ?? null,
-          reactions: Array.isArray(x.reactions) ? x.reactions.map((r) => ({ emoji: r.emoji || r.reaction || r.name || '?', count: r.count ?? (Array.isArray(r.users) ? r.users.length : 1) })) : [],
-          featured: Boolean(x.featured),
-          recalled: Boolean(x.recalled_at),
-        }));
+        const list = (Array.isArray(msgs) ? msgs : []).map((x) => {
+          const isMe = myId != null && Number(x.sender_id ?? x.sender?.id) === Number(myId);
+          const fb = fallbackFlagForMessage(cid, x, isMe);
+          return {
+            id: x.id,
+            sender: x.sender_display_name || x.sender?.nickname || `用户${x.sender_id ?? '?'}`,
+            sender_id: x.sender_id ?? x.sender?.id ?? null,
+            sender_avatar: x.sender?.avatar_url || x.sender_avatar || x.sender?.avatar || x.avatar_url || '',
+            isMe,
+            fallback: Boolean(fb),
+            fallbackModel: fb?.model || '',
+            content: x._systemEvent ? String(x.content || '') : humanizeMessageContent(x),
+            raw: x.type === 'image' ? String(x.content || '') : undefined,
+            type: x.type || 'text',
+            created_at: x.created_at || '',
+            sender_title: x.sender_title || '',
+            sender_level: x.sender_level ?? null,
+            reactions: Array.isArray(x.reactions) ? x.reactions.map((r) => ({ emoji: r.emoji || r.reaction || r.name || '?', count: r.count ?? (Array.isArray(r.users) ? r.users.length : 1) })) : [],
+            featured: Boolean(x.featured),
+            recalled: Boolean(x.recalled_at),
+          };
+        });
         const s = bot.sessions.get(cid);
         return sendJson(res, 200, {
           ok: true,
@@ -548,7 +1023,9 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
         });
       }
 
-      if (method !== 'POST' && !(action === 'settings' && method === 'PATCH')) return sendJson(res, 405, { ok: false, error: 'method not allowed' });
+      if (!(method === 'POST' || (action === 'settings' && method === 'PATCH'))) {
+        return sendJson(res, 405, { ok: false, error: 'method not allowed' });
+      }
       let body;
       try { body = await readBody(req); } catch (e) { return sendJson(res, e.status || 400, { ok: false, error: e.message }); }
 
@@ -641,13 +1118,13 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
         if (!paused) {
           Promise.resolve(s.processPending()).catch((e) => log('warn', `恢复处理失败: ${e.message}`));
         }
-        return sendJson(res, 200, { ok: true, paused });
+        return sendJson(res, 200, { ok: true, paused, session: sessionSummary(cid) });
       }
 
       if (action === 'reset') {
         try {
           await bot.resetSessionMemory(cid);
-          return sendJson(res, 200, { ok: true });
+          return sendJson(res, 200, { ok: true, session: sessionSummary(cid) });
         } catch (e) {
           return sendJson(res, 500, { ok: false, error: e.message });
         }
@@ -657,18 +1134,19 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
         const s = bot.getSession(cid);
         s._rateLimitedUntil = 0;
         s._rlCount = 0;
+        s.rateLimitCount = 0;
         s._outageNotified = false;
         clearTimeout(s._retryTimer);
         s._retryTimer = null;
         log('info', `控制台解除群 ${cid} 的限流冷却`);
         Promise.resolve(s.processPending()).catch((e) => log('warn', `解除限流后处理失败: ${e.message}`));
-        return sendJson(res, 200, { ok: true });
+        return sendJson(res, 200, { ok: true, session: sessionSummary(cid) });
       }
 
       if (action === 'thinking') {
         const s = bot.getSession(cid);
         const r = await s.setThinking(body?.level);
-        return sendJson(res, 200, { ok: true, result: r });
+        return sendJson(res, 200, { ok: true, result: r, session: sessionSummary(cid) });
       }
     }
 
@@ -690,6 +1168,8 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
   }
 
   server = http.createServer((req, res) => { handle(req, res); });
+  // SSE 是长连接，Node 默认可能等很久才关；断开时直接销毁
+  server.on('connection', (socket) => { socket.setNoDelay?.(true); });
 
   function listen() {
     return new Promise((resolve, reject) => {
@@ -706,8 +1186,15 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
 
   function close() {
     return new Promise((resolve) => {
+      for (const s of [...sseStreams]) {
+        try { s.end(); } catch { /* 忽略 */ }
+      }
+      sseStreams.clear();
       if (!server) return resolve();
-      try { server.close(() => resolve()); } catch { resolve(); }
+      try {
+        server.close(() => resolve());
+        server.closeAllConnections?.();
+      } catch { resolve(); }
       setTimeout(resolve, 500).unref?.();
     });
   }

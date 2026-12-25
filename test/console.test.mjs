@@ -293,7 +293,12 @@ test('控制台：密码登录 / 状态 / 配置热改 / 接管发消息 / 暂�
     const st = await call('/api/status');
     assert.equal(st.status, 200);
     assert.equal(st.data.ok, true);
+    assert.equal(st.data.provider, 'chatglm', '未配 AMD Key 时回退到已配的 GLM 网页版');
     assert.equal(st.data.model, 'glm-5.4');
+    assert.equal(st.data.schema, 2);
+    assert.equal(st.data.overview.main.provider, 'chatglm');
+    assert.ok(st.data.overview.limiter, '状态里带限流器快照');
+    assert.ok(Array.isArray(st.data.models) && st.data.models.some((m) => m.key === 'amd|DeepSeek-V4.1-Flash'));
     assert.equal(st.data.config.editable.echoLimit, bot.config.echoLimit);
     assert.equal(st.data.config.editable.echoLimit, 100, '.env 里 XCAI_ECHO_LIMIT=100 被读到');
     assert.ok(Array.isArray(st.data.sessions));
@@ -630,7 +635,7 @@ test('每群设置：控制台关闭启用后该群不建会话不回复；改�
     assert.equal(sw.data.effective.model, 'glm-custom');
     assert.equal(bot.resolveGroupConfig('gOff').model, 'glm-custom');
     const st = await call('/api/status');
-    assert.ok(st.data.modelCatalog.length >= 3);
+    assert.ok(st.data.models.length >= 4 && st.data.modelCatalog.length >= 4);
     // 落盘
     const saved = JSON.parse(await readFile(stateFile, 'utf8'));
     assert.equal(saved.groupSettings.gOff.model, 'glm-custom');

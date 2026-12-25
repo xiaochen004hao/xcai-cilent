@@ -14,6 +14,8 @@
  * （两个实例同时连 WS 或同时轮询会各回一遍）。切换实例前停掉另一个。
  */
 
+import { migrateState, SCHEMA_VERSION } from './state-migrate.js';
+
 /** 取时间戳（非法返回 0） */
 function ts(v) {
   const n = Date.parse(String(v || ''));
@@ -65,9 +67,11 @@ function pickSession(a, b, preferLocal) {
  * 同一份入参无论顺序，结果除时间字段/并列偏好外一致；本地优先打破并列。
  */
 export function mergeStates(local = {}, remote = {}) {
-  const a = local && typeof local === 'object' ? local : {};
-  const b = remote && typeof remote === 'object' ? remote : {};
+  // 先迁移再合并：旧版 zai|* / hy4|* 槽位与模型在进入合并前就丢掉/归一到 amd
+  const a = migrateState(local && typeof local === 'object' ? local : {});
+  const b = migrateState(remote && typeof remote === 'object' ? remote : {});
   const merged = {};
+  merged.schemaVersion = SCHEMA_VERSION;
 
   // welcomed 并集
   const welcomed = {};

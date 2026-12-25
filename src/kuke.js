@@ -398,6 +398,7 @@ export class KukeDriver {
       joinQuestion: (c.join_question || '').trim(),
       botEnabled: c.bot_enabled,
       type: c.type || '',
+      avatarUrl: c.avatar_url || c.avatar || c.icon_url || c.icon || '',
     };
     // 顺手刷新 isGroup/title 缓存
     this._convCache.set(conversationId, {

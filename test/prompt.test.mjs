@@ -24,9 +24,24 @@ test('系统提示词：改名后替换名字', () => {
   assert.ok(!prompt.includes('XCAI：'), '前缀说明里的名字也应替换掉');
 });
 
-test('配置：环境变量字符串会转成数值/布尔', () => {
+test('系统提示词：不再硬编码 GLM 网页版"自带联网"能力，能力口径由每轮规则提醒/状态块按模型下发', () => {
+  const prompt = loadSystemPrompt(loadConfig({ name: 'XCAI' }));
+  assert.doesNotMatch(prompt, /是你自带的联网能力/, '不能写死联网能力（AMD 主模型没有联网）');
+  assert.doesNotMatch(prompt, /联网检索由平台自动完成/, '不能写死平台联网');
+  assert.match(prompt, /自带联网/, '只保留条件说明：以每轮状态/规则提醒为准');
+  assert.match(prompt, /没有联网能力/, '明确没有联网时该怎么说');
+  assert.match(prompt, /当前是纯文本模型看不了图/, '视觉能力按模型下发');
+});
+
+test('配置：环境变量字符串会转成数值/布尔（chatglmNetworking 兼容旧 isNetworking）', () => {
   const c = loadConfig({ echoLimit: '12', echoWindowMs: '0', isNetworking: 'false' });
   assert.equal(c.echoLimit, 12);
   assert.equal(c.echoWindowMs, 0);
   assert.equal(c.isNetworking, false);
+  assert.equal(c.chatglmNetworking, false);
+  const c2 = loadConfig({ thinking: 'nope' });
+  assert.equal(c2.thinking, 'fast', '未知思考档位回落到最低档 fast');
+  const c3 = loadConfig({});
+  assert.equal(c3.mainProvider, 'amd');
+  assert.equal(c3.model, 'DeepSeek-V4.1-Flash');
 });

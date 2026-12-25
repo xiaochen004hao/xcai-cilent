@@ -3,7 +3,13 @@ import { createBackend, GLMBackend, normalizeThinkingLevel, normalizeMainProvide
 import { OpenAICompatClient } from './openai-compat.js';
 import { QianwenWebClient, qianwenModelLabel } from './qianwen-web.js';
 import { YuanbaoWebClient } from './yuanbao-web.js';
-import { FallbackChain } from './fallback-chain.js';
+import { ApiLimiter } from './api-limiter.js';
+import { migrateState, SCHEMA_VERSION } from './state-migrate.js';
+import { GroupProfiles } from './group-profiles.js';
+import {
+  AMD_DEFAULT_MODEL, AMD_DEFAULT_BASE, AMD_FALLBACK_MODEL,
+  normalizeProviderId, providerLabel, providerDescriptor,
+} from './providers.js';
 import { createToolRunner } from './tools.js';
 import { createLogger, preview, shortId } from './logger.js';
 import { isGuardRefusal, humanizeMessageContent, cleanOutgoingText } from './format.js';
@@ -248,36 +254,45 @@ export class XCAIBot {
     // 每个群机器人的角色（admin/member/unknown）：管理员工具门禁 + 每轮状态提示用
     this._roles = new Map();
     this._stateDirty = false;
-    // 主模型提供方（XCAI_MAIN_PROVIDER）：chatglm / qianwen-web / yuanbao-web / zai；缺凭证自动回退
+    // 主模型提供方（XCAI_MAIN_PROVIDER）：amd（默认）| chatglm | qianwen-web | yuanbao-web
+    // 旧版 zai / hy4 作为迁移别名统一映射到 amd
     this.mainProvider = normalizeMainProvider(this.config.mainProvider);
     // 千问国内版凭证：Cookie + 用户 id + 设备 id（npm run qianwen:login 导出）
     this.qianwenReady = Boolean(this.config.qianwenCookie && this.config.qianwenUserId && this.config.qianwenDeviceId);
-    if (this.mainProvider === 'qianwen-web' && !this.qianwenReady) {
-      this.log.warn('XCAI_MAIN_PROVIDER=qianwen-web 但未配置千问国内版凭证（运行 npm run qianwen:login 导出 .state/qianwen-session.json），已回退为 chatglm 主模型');
-      this.mainProvider = 'chatglm';
-    }
     // 元宝凭证：Cookie + 设备签名头（npm run yuanbao:login 导出）
     this.yuanbaoReady = Boolean(this.config.yuanbaoCookie && Object.keys(this.config.yuanbaoHeaders || {}).length);
+    // GLM 网页版凭证（只在控制台按群手动选择 chatglm 时使用）
+    this.chatglmReady = Boolean(this.config.chatglmRefreshToken || this.config.chatglmCookieString);
+    // AMD GPU Cloud（OpenAI 兼容 API）：默认主通道；Key 为 XCAI_AMD_API_KEY（旧 HY4_API_KEY 只读兼容）
+    this.amdReady = Boolean(String(this.config.amdApiKey || '').trim());
+    if (this.mainProvider === 'qianwen-web' && !this.qianwenReady) {
+      this.log.warn('XCAI_MAIN_PROVIDER=qianwen-web 但未配置千问国内版凭证（运行 npm run qianwen:login 导出 .state/qianwen-session.json）');
+      this.mainProvider = this.amdReady ? 'amd' : (this.chatglmReady ? 'chatglm' : 'amd');
+    }
     if (this.mainProvider === 'yuanbao-web' && !this.yuanbaoReady) {
-      this.log.warn('XCAI_MAIN_PROVIDER=yuanbao-web 但未配置元宝凭证（运行 npm run yuanbao:login 导出 .state/yuanbao-session.json），已回退为主模型');
-      this.mainProvider = 'chatglm';
+      this.log.warn('XCAI_MAIN_PROVIDER=yuanbao-web 但未配置元宝凭证（运行 npm run yuanbao:login 导出 .state/yuanbao-session.json）');
+      this.mainProvider = this.amdReady ? 'amd' : (this.chatglmReady ? 'chatglm' : 'amd');
     }
-    // Z.AI 开放平台（GLM-4.7-Flash 免费模型）：API Key 为 ZAI_API_KEY（或 XCAI_ZAI_API_KEY）
-    this.zaiReady = Boolean(String(this.config.zaiApiKey || '').trim());
-    if (this.mainProvider === 'zai' && !this.zaiReady) {
-      this.log.warn('XCAI_MAIN_PROVIDER=zai 但未配置 Z.AI API Key（ZAI_API_KEY），已回退为 chatglm 主模型');
-      this.mainProvider = 'chatglm';
-    }
-    // AMD GPU Cloud（Hy4-flash）：API Key 为 HY4_API_KEY（或 XCAI_HY4_API_KEY）
-    this.hy4Ready = Boolean(String(this.config.hy4ApiKey || '').trim());
-    if (this.mainProvider === 'hy4' && !this.hy4Ready) {
-      this.log.warn('XCAI_MAIN_PROVIDER=hy4 但未配置 AMD Hy4 API Key（HY4_API_KEY），已回退为 chatglm 主模型');
-      this.mainProvider = 'chatglm';
+    if (this.mainProvider === 'amd' && !this.amdReady) {
+      if (this.chatglmReady) {
+        // 老用户升级/本地测试兜底：没配 AMD Key 但还有 GLM 网页凭证时先跑 chatglm（配好 Key 重启即恢复 AMD）
+        this.log.warn('未配置 AMD API Key（XCAI_AMD_API_KEY），主模型暂时回退为 GLM 网页版（chatglm）；配置 Key 后重启即恢复 AMD GPU Cloud');
+        this.mainProvider = 'chatglm';
+      } else {
+        this.log.warn('XCAI_MAIN_PROVIDER=amd 但未配置 AMD API Key（XCAI_AMD_API_KEY）：调用时会报错，请在 .env 配置或在控制台按群手动选择其它提供方');
+      }
     }
     this.config.mainProvider = this.mainProvider;
+    // AMD 共享限流器：主模型 + 自动降级模型共用同一个 key，串行排队、429 同步暂停
+    this.amdLimiter = new ApiLimiter({
+      key: 'amd',
+      maxConcurrent: Number(this.config.amdConcurrency) || 1,
+      minIntervalMs: Number.isFinite(Number(this.config.amdMinIntervalMs)) ? Number(this.config.amdMinIntervalMs) : 800,
+      maxRetries: Number.isFinite(Number(this.config.amdMaxRetries)) ? Number(this.config.amdMaxRetries) : 2,
+    });
     // 所有群会话共享一个 GLM 客户端（同一凭证池，避免每群各自 refresh）
-    this.client = (this.config.chatglmRefreshToken || this.config.chatglmCookieString)
-      ? GLMBackend.createClient(this.config)
+    this.client = this.chatglmReady
+      ? GLMBackend.createClient({ ...this.config, model: this.config.chatglmModel || 'glm-5.4' })
       : null;
     // 共享千问国内版客户端（Cookie+XSRF 鉴权；无需浏览器票据/滑块，凭证有效期以月计）
     this.qianwenClient = this.qianwenReady
@@ -308,17 +323,31 @@ export class XCAIBot {
         log: (...a) => this.log.warn('[元宝]', ...a),
       })
       : null;
+    // 自动降级通道：只使用 AMD API 模型（默认 GLM-5.3-Flash），与主模型共享限流器；
+    // 网页通道（chatglm / qianwen-web / yuanbao-web）只能在控制台按群手动选择，不参与自动降级。
+    this.fallback = this._buildFallback();
     const providerDesc = this.mainProvider === 'qianwen-web'
       ? `千问国内版 qianwen.com（${qianwenModelLabel(this.config.qianwenModel)}）`
       : this.mainProvider === 'yuanbao-web'
         ? '腾讯元宝 yuanbao.tencent.com（DeepSeek 思考模式）'
-        : this.mainProvider === 'zai'
-          ? `Z.AI 开放平台 api.z.ai（${this.config.zaiModel || 'glm-4.7-flash'}）`
-          : this.mainProvider === 'hy4'
-            ? `AMD GPU Cloud（${this.config.hy4Model || 'Hy4-flash'}）`
-            : `chatglm.cn ${this.config.model}`;
+        : this.mainProvider === 'amd'
+          ? `AMD GPU Cloud（${this.config.model || AMD_DEFAULT_MODEL}${this.fallback?.models?.length ? `，自动降级 ${this.fallback.models.join('/')}` : ''}）`
+          : `chatglm.cn（${this.config.chatglmModel || 'glm-5.4'}）`;
     this.log.info(`主模型提供方: ${providerDesc}`);
     this.state = { lastIds: {}, sessions: {}, groupSettings: {} };
+    // 群资料缓存（群名/头像/简介）：控制台展示真实群信息，Session 初始化时顺手更新
+    this.groups = new GroupProfiles({ bot: this, log: (...a) => this.log.debug('群资料', ...a) });
+    this.groups.load();
+    // 降级回答标记（控制台在聊天记录里给这些消息加「降级回答」角标）
+    this._fallbackReplies = new Map();
+    // 运行期观测（控制台用）：按模型聚合的调用统计 + 降级次数 + 事件环形缓冲
+    this.modelStats = {};
+    this._fallbackCount = 0;
+    this._lastFallback = null;
+    this._startedAt = Date.now();
+    this._events = [];
+    this._eventSeq = 0;
+    this._eventSubs = new Set();
     this.toolRunner = createToolRunner({
       getOnlineUsers: () => this.driver?.getOnlineUsers?.() ?? '[]',
       getGroupInfo: (cid) => this.driver?.getConversationContext?.(cid) ?? null,
@@ -328,9 +357,6 @@ export class XCAIBot {
       runPythonTimeout: 2000,
       timezone: this.config.timezone,
     });
-    // 主对话限流降级通道（可选）：OpenAI 兼容（Z.AI GLM-4.7-Flash 等）+ 千问国内版（QianwenWebClient），
-    // 按 XCAI_FALLBACK_PROVIDER 或自动顺序串成 FallbackChain（一家失败换下一家）
-    this.fallback = this._buildFallback();
     // 已发过宣传的会话：内存去重 + 落盘去重（重启也不能再发一遍）
     this._welcomed = new Set();
     this.promo = loadPromoText();
@@ -424,7 +450,8 @@ export class XCAIBot {
   // ------------------------------------------------------------------ 状态同步
   /** 把一份（合并后的）state 应用到内存（不直接覆盖运行中的 GLM 会话，只影响落盘/后续新会话） */
   applyMergedState(merged, { save = true } = {}) {
-    this.state = { ...merged, promptHash: this.promptHash };
+    // 合并来的 state 同样先做 schema v2 迁移（丢掉旧 zai|* / hy4|* 槽位）
+    this.state = { ...migrateState(merged), promptHash: this.promptHash };
     for (const id of Object.keys(this.state.welcomed || {})) this._welcomed.add(String(id));
     // 导入/同步带来不同的会话 id 时，丢弃空闲的旧内存会话，下一条消息按新 id 续接。
     // 关键：必须按当前后端对应的平台/模型槽位比较——以前拿 GLM id 去比千问会话，每次同步都误删重建（"经常开新对话"）。
@@ -436,8 +463,8 @@ export class XCAIBot {
       const slot = saved.platformSessions?.[`${prov}|${model}`];
       const metaOk = !saved.aiProvider || (saved.aiProvider === prov && (!saved.aiModel || saved.aiModel === model));
       const legacyOk = metaOk && (saved.aiProvider === prov);
-      if (prov === 'zai' || prov === 'hy4') {
-        // 无状态后端：只有合并进来更长的 dialog 历史时才丢弃空闲会话，让下条消息按新历史重建
+      if (prov === 'amd') {
+        // 无状态后端（AMD）：只有合并进来更长的 dialog 历史时才丢弃空闲会话，让下条消息按新历史重建
         const wantLen = Array.isArray(slot?.dialog) ? slot.dialog.length : 0;
         const curLen = typeof s.backend?.exportDialog === 'function' ? s.backend.exportDialog().length : 0;
         if (wantLen > curLen && !s.processing) {
@@ -561,22 +588,35 @@ export class XCAIBot {
     if (!patch || typeof patch !== 'object') throw new Error('patch 必须是对象');
     const applied = {};
     const persisted = {};
-    const numKeys = ['echoLimit', 'echoWindowMs', 'batchMs', 'multiMsgDelayMs', 'rateLimitCooldownMs', 'rateLimitMaxCooldownMs', 'guardCooldownMs', 'fallbackTimeout'];
+    const touchAmd = { limiter: false, client: false, fallback: false };
+    const numKeys = [
+      'echoLimit', 'echoWindowMs', 'batchMs', 'multiMsgDelayMs',
+      'rateLimitCooldownMs', 'rateLimitMaxCooldownMs', 'guardCooldownMs',
+      'amdTimeout', 'amdConcurrency', 'amdMinIntervalMs', 'amdMaxRetries',
+    ];
     for (const key of numKeys) {
       if (patch[key] === undefined || patch[key] === '') continue;
       const n = Number(patch[key]);
       if (!Number.isFinite(n) || n < 0) throw new Error(`${key} 必须是非负数字`);
+      if (key === 'amdTimeout' && n < 1000) throw new Error('amdTimeout 不能小于 1000ms');
+      if (key === 'amdConcurrency' && n < 1) throw new Error('amdConcurrency 必须 >= 1');
       this.config[key] = n;
       applied[key] = n;
       if (RUNTIME_CONFIG_KEYS.includes(key)) persisted[key] = n;
+      if (key === 'amdTimeout' || key === 'amdMaxRetries') touchAmd.client = true;
+      if (key === 'amdConcurrency' || key === 'amdMinIntervalMs' || key === 'amdMaxRetries') touchAmd.limiter = true;
     }
-    if (patch.isNetworking !== undefined) {
-      const v = typeof patch.isNetworking === 'string'
-        ? !/^(false|0|no|off)$/i.test(patch.isNetworking.trim())
-        : Boolean(patch.isNetworking);
-      this.config.isNetworking = v;
+    // 联网搜索只属于 chatglm 网页版（内部字段 chatglmNetworking；兼容旧 patch.isNetworking 写法）
+    const networkingPatch = patch.chatglmNetworking !== undefined ? patch.chatglmNetworking : patch.isNetworking;
+    if (networkingPatch !== undefined) {
+      const v = typeof networkingPatch === 'string'
+        ? !/^(false|0|no|off)$/i.test(networkingPatch.trim())
+        : Boolean(networkingPatch);
+      this.config.chatglmNetworking = v;
+      this.config.isNetworking = v; // 兼容旧字段 / 旧调用
+      applied.chatglmNetworking = v;
       applied.isNetworking = v;
-      persisted.isNetworking = v;
+      persisted.chatglmNetworking = v;
     }
     if (patch.thinking !== undefined) {
       const level = normalizeThinkingLevel(patch.thinking);
@@ -595,44 +635,46 @@ export class XCAIBot {
       this.config.model = m;
       applied.model = m;
       persisted.model = m;
-      // 只影响没有单独设置模型/提供方的 GLM 群（每群覆盖优先）
+      // AMD 群：下条消息由 getSession 按新的「amd|模型」槽位自动切换会话；不改运行中的网页后端
+    }
+    if (patch.chatglmModel !== undefined) {
+      const m = String(patch.chatglmModel || '').trim();
+      if (!m || m.length > 60 || !/^[A-Za-z0-9._-]+$/.test(m)) throw new Error('chatglmModel 不合法');
+      this.config.chatglmModel = m;
+      applied.chatglmModel = m;
+      persisted.chatglmModel = m;
+      // 只影响没有单独设置模型/提供方的 GLM 网页群（每群覆盖优先）
       for (const [id, s] of this.sessions) {
         const gs = this.getGroupSettings(id);
         if (gs.provider === 'auto' && !gs.model && s.backend?.provider === 'chatglm' && s.backend?.config) s.backend.config.model = m;
       }
-      // 控制台「默认 GLM 模型」同时可改 Z.AI / Hy4 模型（仅对未单独设定模型的群）
-      for (const [id, s] of this.sessions) {
-        const gs = this.getGroupSettings(id);
-        if (gs.provider === 'zai' && !gs.model && s.backend?.provider === 'zai') s.backend.model = m;
-        if (gs.provider === 'hy4' && !gs.model && s.backend?.provider === 'hy4') s.backend.model = m;
-      }
     }
-    // 备用通道（可选）
-    let fbTouched = false;
-    if (patch.fallbackBase !== undefined) {
-      this.config.fallbackBase = String(patch.fallbackBase || '').trim();
-      applied.fallbackBase = this.config.fallbackBase;
-      fbTouched = true;
-    }
-    if (patch.fallbackModels !== undefined) {
-      const models = (Array.isArray(patch.fallbackModels) ? patch.fallbackModels : String(patch.fallbackModels || '').split(','))
+    // AMD 自动降级模型链（只能是 AMD API 模型；默认 GLM-5.3-Flash）
+    if (patch.amdFallbackModels !== undefined) {
+      const list = (Array.isArray(patch.amdFallbackModels) ? patch.amdFallbackModels : String(patch.amdFallbackModels || '').split(','))
         .map((x) => String(x).trim()).filter(Boolean).slice(0, 6);
-      if (!models.length) throw new Error('fallbackModels 至少一个模型');
-      this.config.fallbackModels = models;
-      applied.fallbackModels = models;
-      fbTouched = true;
+      if (!list.length) throw new Error('amdFallbackModels 至少一个模型');
+      this.config.amdFallbackModels = list;
+      applied.amdFallbackModels = list;
+      persisted.amdFallbackModels = list;
+      touchAmd.fallback = true;
     }
-    if (patch.fallbackKey !== undefined && String(patch.fallbackKey).trim() !== '') {
-      this.config.fallbackKey = String(patch.fallbackKey).trim();
-      applied.fallbackKey = '(已更新，不回显)';
-      fbTouched = true;
+    if (touchAmd.limiter) {
+      this.amdLimiter.maxConcurrent = Math.max(1, Number(this.config.amdConcurrency) || 1);
+      this.amdLimiter.minIntervalMs = Math.max(0, Number(this.config.amdMinIntervalMs) || 0);
+      this.amdLimiter.maxRetries = Math.max(0, Number(this.config.amdMaxRetries) || 0);
     }
-    if (patch.fallbackTimeout !== undefined) {
-      this.config.fallbackTimeout = Number(patch.fallbackTimeout) || 20000;
-      applied.fallbackTimeout = this.config.fallbackTimeout;
-      fbTouched = true;
+    if (touchAmd.client || touchAmd.limiter) {
+      for (const s of this.sessions.values()) {
+        const c = s.backend?.client;
+        if (s.backend?.provider === 'amd' && c) {
+          c.timeout = Number(this.config.amdTimeout) || 120000;
+          c.maxRetries = Math.max(0, Number(this.config.amdMaxRetries) || 0);
+        }
+      }
+      touchAmd.fallback = true;
     }
-    if (fbTouched) this.rebuildFallback();
+    if (touchAmd.fallback) this.rebuildFallback();
     if (Object.keys(persisted).length) {
       try {
         const file = runtimeConfigFile(this.config);
@@ -702,87 +744,153 @@ export class XCAIBot {
   }
 
   /**
-   * 组装备用通道：支持 OpenAI 兼容服务商、Z.AI（zai，GLM-4.7-Flash 免费模型）、千问国内版（qianwen-web）与元宝（yuanbao-web）。
-   * 顺序优先级：XCAI_FALLBACK_PROVIDER（逗号分隔）> 自动（配了 OpenAI 就 OpenAI，再加 Z.AI / 千问 / 元宝）。
-   * 缺凭证的 provider 会被跳过；一个都没有返回 null。
+   * 组装自动降级通道：只使用 AMD GPU Cloud 的 API 模型（默认 GLM-5.3-Flash，可用 XCAI_AMD_FALLBACK_MODELS 配置）。
+   * 网页通道（chatglm / qianwen-web / yuanbao-web）只能在控制台按群手动选择，绝不进入自动降级。
+   * 缺 AMD Key，或降级模型与主模型（provider=amd 时）完全重复 → 返回 null。
    */
   _buildFallback() {
     const c = this.config;
-    const hasOpenAI = Boolean(c.fallbackKey && c.fallbackBase);
-    const hasZai = Boolean(String(c.zaiApiKey || '').trim());
-    const hasHy4 = Boolean(String(c.hy4ApiKey || '').trim());
-    const hasQianwen = Boolean(c.qianwenCookie && c.qianwenUserId && c.qianwenDeviceId);
-    const hasYuanbao = Boolean(c.yuanbaoCookie && Object.keys(c.yuanbaoHeaders || {}).length);
-    const wanted = String(c.fallbackProvider || '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
+    const apiKey = String(c.amdApiKey || '').trim();
+    if (!apiKey) return null;
     const mainProv = normalizeMainProvider(c.mainProvider);
-    const order = wanted.length ? wanted : [
-      hasOpenAI && 'openai',
-      hasZai && mainProv !== 'zai' && 'zai',
-      hasHy4 && mainProv !== 'hy4' && 'hy4',
-      hasQianwen && mainProv !== 'qianwen-web' && 'qianwen-web',
-      hasYuanbao && mainProv !== 'yuanbao-web' && 'yuanbao-web',
-    ].filter(Boolean);
+    const mainModel = mainProv === 'amd'
+      ? String(c.model || AMD_DEFAULT_MODEL).trim()
+      : '';
+    const wanted = (Array.isArray(c.amdFallbackModels) ? c.amdFallbackModels : [c.amdFallbackModels])
+      .map((x) => String(x || '').trim()).filter(Boolean);
+    const models = (wanted.length ? wanted : [AMD_FALLBACK_MODEL])
+      .filter((m) => !(mainProv === 'amd' && m === mainModel));
+    if (!models.length) return null;
+    return new OpenAICompatClient({
+      apiKey,
+      base: String(c.amdBase || AMD_DEFAULT_BASE).replace(/\/+$/, ''),
+      models,
+      timeout: Number(c.amdTimeout) || 120000,
+      maxRetries: Number.isFinite(Number(c.amdMaxRetries)) ? Number(c.amdMaxRetries) : 2,
+      fetchImpl: c.fetchImpl,
+      limiter: this.amdLimiter,
+      limiterKey: 'amd-fallback',
+      name: 'AMD 自动降级',
+      log: (...a) => this.log.warn('[AMD降级]', ...a),
+    });
+  }
 
-    const providers = [];
-    for (const name of order) {
-      if ((name === 'zai' || name === 'z.ai' || name === 'z-ai') && hasZai && mainProv !== 'zai') {
-        // Z.AI 开放平台（GLM-4.7-Flash 免费模型）：自动串进备用链，主模型限流时顶上
-        providers.push(new OpenAICompatClient({
-          apiKey: c.zaiApiKey,
-          base: c.zaiBase || 'https://api.z.ai/api/paas/v4',
-          models: [c.zaiModel || 'glm-4.7-flash'],
-          timeout: Number(c.zaiTimeout) || 60000,
-          fetchImpl: c.fetchImpl,
-          log: (...a) => this.log.warn('[Z.AI降级]', ...a),
-        }));
-      } else if ((name === 'hy4' || name === 'hy4-flash' || name === 'amd') && hasHy4 && mainProv !== 'hy4') {
-        // AMD GPU Cloud（Hy4-flash）：自动串进备用链
-        providers.push(new OpenAICompatClient({
-          apiKey: c.hy4ApiKey,
-          base: c.hy4Base || 'https://developer.amd.com.cn/radeon/api/v1',
-          models: [c.hy4Model || 'Hy4-flash'],
-          timeout: Number(c.hy4Timeout) || 60000,
-          fetchImpl: c.fetchImpl,
-          log: (...a) => this.log.warn('[Hy4降级]', ...a),
-        }));
-      } else if ((name === 'openai' || name === 'compat') && hasOpenAI) {
-        providers.push(new OpenAICompatClient({
-          apiKey: c.fallbackKey,
-          base: c.fallbackBase,
-          models: c.fallbackModels,
-          timeout: Number(c.fallbackTimeout) || 20000,
-          fetchImpl: c.fetchImpl,
-          log: (...a) => this.log.warn('[降级]', ...a),
-        }));
-      } else if ((name === 'qianwen-web' || name === 'qianwen') && hasQianwen && mainProv !== 'qianwen-web') {
-        providers.push(new QianwenWebClient({
-          cookie: c.qianwenCookie || '',
-          xsrfToken: c.qianwenXsrfToken || '',
-          userId: c.qianwenUserId || '',
-          deviceId: c.qianwenDeviceId || '',
-          groupId: c.qianwenGroupId || '',
-          base: c.qianwenBase || 'https://chat2.qianwen.com',
-          model: c.qianwenModel || 'tongyi-qwen38-flash-model',
-          timeout: Number(c.qianwenTimeout) || 60000,
-          fetchImpl: c.fetchImpl,
-          log: (...a) => this.log.warn('[千问国内版]', ...a),
-        }));
-      } else if ((name === 'yuanbao-web' || name === 'yuanbao') && hasYuanbao && mainProv !== 'yuanbao-web') {
-        providers.push(new YuanbaoWebClient({
-          cookie: c.yuanbaoCookie || '',
-          headers: c.yuanbaoHeaders || {},
-          agentId: c.yuanbaoAgentId || '',
-          projectId: c.yuanbaoProjectId || '',
-          chatModelId: c.yuanbaoChatModelId || '',
-          base: c.yuanbaoBase || '',
-          timeout: Number(c.yuanbaoTimeout) || 90000,
-          fetchImpl: c.fetchImpl,
-          log: (...a) => this.log.warn('[元宝]', ...a),
-        }));
-      }
+  // ------------------------------------------------------------------ 运行期观测（控制台）
+  /** 订阅运行期事件（SSE 用）；返回取消订阅函数 */
+  onEvent(fn) {
+    if (typeof fn !== 'function') return () => {};
+    this._eventSubs.add(fn);
+    return () => this._eventSubs.delete(fn);
+  }
+
+  _emitEvent(type, data = {}) {
+    const now = Date.now();
+    const ev = { id: ++this._eventSeq, at: new Date(now).toISOString(), ts: now, type, data };
+    this._events.push(ev);
+    if (this._events.length > 200) this._events.splice(0, this._events.length - 200);
+    for (const fn of this._eventSubs) {
+      try { fn(ev); } catch { /* 订阅方出错不影响主流程 */ }
     }
-    if (!providers.length) return null;
-    return providers.length === 1 ? providers[0] : new FallbackChain(providers);
+    return ev;
+  }
+
+  getEvents(limit = 100) {
+    const n = Math.max(1, Math.min(200, Number(limit) || 100));
+    return this._events.slice(-n);
+  }
+
+  /** 按「provider|model」聚合调用统计（rolling，进程内） */
+  _recordModelStat(provider, model, { ok = true, latencyMs = 0, fallback = false, rateLimited = false, usage = null, error = '' } = {}) {
+    const prov = String(provider || 'unknown');
+    const mod = String(model || 'unknown');
+    const key = `${prov}|${mod}`;
+    const st = this.modelStats[key] || (this.modelStats[key] = {
+      key, provider: prov, model: mod,
+      calls: 0, ok: 0, errors: 0, rateLimits: 0, fallbacks: 0,
+      totalLatencyMs: 0, lastLatencyMs: 0,
+      lastSuccessAt: 0, lastErrorAt: 0, lastError: '',
+      promptTokens: 0, completionTokens: 0, reasoningTokens: 0, totalTokens: 0,
+      lastUsageAt: 0,
+    });
+    st.calls += 1;
+    const lat = Math.max(0, Math.round(Number(latencyMs) || 0));
+    if (ok) {
+      st.ok += 1;
+      st.lastLatencyMs = lat;
+      if (lat) st.totalLatencyMs += lat;
+      st.lastSuccessAt = Date.now();
+      st.lastError = '';
+    } else {
+      st.errors += 1;
+      st.lastErrorAt = Date.now();
+      st.lastError = String(error || '').slice(0, 240);
+    }
+    if (rateLimited) st.rateLimits += 1;
+    if (fallback) st.fallbacks += 1;
+    if (usage && typeof usage === 'object') {
+      st.promptTokens += Number(usage.promptTokens || 0) || 0;
+      st.completionTokens += Number(usage.completionTokens || 0) || 0;
+      st.reasoningTokens += Number(usage.reasoningTokens || 0) || 0;
+      st.totalTokens += Number(usage.totalTokens || 0) || 0;
+      st.lastUsageAt = Date.now();
+    }
+    return st;
+  }
+
+  getModelStats() {
+    const out = {};
+    for (const [key, st] of Object.entries(this.modelStats)) {
+      const done = st.ok + st.errors;
+      out[key] = {
+        ...st,
+        // 延迟只按成功调用统计（失败/限流的耗时不算进响应速度）
+        avgLatencyMs: st.ok ? Math.round(st.totalLatencyMs / st.ok) : 0,
+        successRate: done ? Math.round((st.ok / done) * 100) : null,
+      };
+    }
+    return out;
+  }
+
+  /** 某会话的运行期状态快照（控制台状态接口 / 群详情抽屉用） */
+  getSessionRuntime(s = {}) {
+    const lim = this.amdLimiter?.snapshot?.() || null;
+    const now = Date.now();
+    const pending = Array.isArray(s.pending) ? s.pending.length : 0;
+    const rlUntil = Math.max(0, Number(s._rateLimitedUntil) || 0);
+    let state = 'idle';
+    if (s.paused) state = 'paused';
+    else if (s.processing) state = s._fallbackActive ? 'fallback' : 'thinking';
+    else if (rlUntil > now) state = 'rate-limited';
+    else if (lim && lim.pauseRemainingMs > 0 && pending > 0) state = 'rate-limited';
+    else if (pending > 0) state = 'queued';
+    else if (
+      (s._fallbackActive && s.processing)
+      || (this._lastFallback?.sessionId === String(s.id) && s.lastFallback && !s._outageNotified
+        && Date.now() - Number(this._lastFallback.at || 0) < 30000)
+    ) state = 'fallback';
+    else if (s.lastError && s.lastErrorAt > (s.lastSuccessAt || 0) && now - s.lastErrorAt < 120000 && !s._outageNotified) state = 'error';
+    const tokens = s.tokens || { prompt: 0, completion: 0, reasoning: 0, total: 0 };
+    return {
+      state,
+      pending,
+      paused: Boolean(s.paused),
+      processing: Boolean(s.processing),
+      processingSince: s.processingSince || 0,
+      rateLimitedUntil: rlUntil > now ? rlUntil : 0,
+      rateLimitCount: s.rateLimitCount || 0,
+      lastLatencyMs: s.lastLatencyMs || 0,
+      lastSuccessAt: s.lastSuccessAt || 0,
+      lastError: s.lastError || '',
+      lastErrorAt: s.lastErrorAt || 0,
+      lastProvider: s.lastProvider || s.backend?.provider || '',
+      lastModelUsed: s.lastModelUsed || '',
+      lastFallback: Boolean(s.lastFallback),
+      fallbackActive: Boolean(s._fallbackActive),
+      fallbackCount: s.fallbackCount || 0,
+      lastFallbackInfo: s._lastFallback || null,
+      tokens: { ...tokens },
+      lastTokens: s.lastTokens || null,
+    };
   }
 
   /** 角色变了（role_updated 事件）→ 刷新并记日志 */
@@ -814,10 +922,10 @@ export class XCAIBot {
     return fresh;
   }
 
-  /** 给某个后端挑它的模型 id：千问/元宝/Z.AI/Hy4 用 backend.model，GLM 用 backend.config.model */
+  /** 给某个后端挑它的模型 id：AMD/千问/元宝用 backend.model，GLM 网页用 backend.config.model */
   _backendModel(b) {
     const prov = b?.provider || 'chatglm';
-    return (prov === 'qianwen-web' || prov === 'yuanbao-web' || prov === 'zai' || prov === 'hy4')
+    return (prov === 'amd' || prov === 'qianwen-web' || prov === 'yuanbao-web')
       ? String(b?.model || '')
       : String(b?.config?.model || '');
   }
@@ -829,10 +937,8 @@ export class XCAIBot {
       resumeId: '', resumeQianwenSessionId: '', resumeQianwenParentReqId: '',
       resumeYuanbaoConversationId: '', resumeDialog: [],
     };
-    if (provider === 'hy4') {
-      // Hy4 支持视觉；若槽位缺历史但旧槽有（例如从纯文本 Z.AI 切过来后的首次），不强求
-      info.resumeDialog = Array.isArray(slot?.dialog) ? slot.dialog : [];
-    } else if (provider === 'zai') {
+    if (provider === 'amd') {
+      // AMD 无状态 API：对话历史按「amd|模型」槽位落盘，恢复时整份带回来（dialog 40 条以内）
       info.resumeDialog = Array.isArray(slot?.dialog) ? slot.dialog : [];
     } else if (provider === 'chatglm') {
       info.resumeId = slot?.conversationId || ((samePlatform || legacyOk) ? (saved.glmConversationId || '') : '');
@@ -868,21 +974,21 @@ export class XCAIBot {
       this.log.info(`群 ${cid} 模型设置变更（${existKey} → ${platformKey}），下条消息切换会话`);
     }
     const saved = this.state?.sessions?.[cid] || {};
-    const savedProvider = saved.aiProvider || '';
-    const lastModel = saved.aiModel
+    const savedProvider = normalizeProviderId(saved.aiProvider, { fallback: '' });
+    const savedModel = String(saved.aiModel || '').trim();
+    const lastModel = savedModel
       || (savedProvider === 'qianwen-web' ? 'tongyi-qwen38-flash-model'
         : savedProvider === 'yuanbao-web' ? (this.config.yuanbaoChatModelId || 'deep_seek')
-          : savedProvider === 'zai' ? (this.config.zaiModel || 'glm-4.7-flash')
-            : savedProvider === 'hy4' ? (this.config.hy4Model || 'Hy4-flash')
-              : (savedProvider === 'chatglm' ? (this.config.model || 'glm-5.4') : ''));
+          : savedProvider === 'amd' ? (this.config.model || AMD_DEFAULT_MODEL)
+            : savedProvider === 'chatglm' ? (this.config.chatglmModel || 'glm-5.4') : '');
     const lastKey = savedProvider ? `${savedProvider}|${lastModel}` : '';
     const samePlatform = lastKey === platformKey;
     const ps = (saved.platformSessions && typeof saved.platformSessions === 'object') ? saved.platformSessions : {};
     const slot = ps[platformKey] || null;
     // 旧版 state 没有 platformSessions/aiModel：qianwen 老记录默认就是 3.8，GLM 老记录无模型信息
     const legacyOk = !saved.aiModel && (
-      (provider === 'qianwen-web' && saved.aiProvider === 'qianwen-web' && eff.model === 'tongyi-qwen38-flash-model')
-      || (provider === 'chatglm' && saved.aiProvider === 'chatglm')
+      (provider === 'qianwen-web' && savedProvider === 'qianwen-web' && eff.model === 'tongyi-qwen38-flash-model')
+      || (provider === 'chatglm' && savedProvider === 'chatglm')
       || (!saved.aiProvider && provider === 'chatglm')
     );
     const info = this._slotInfo(saved, ps, platformKey, provider, samePlatform, legacyOk);
@@ -894,16 +1000,21 @@ export class XCAIBot {
     const platformChanged = Boolean(lastKey && lastKey !== platformKey);
     const rejoinHistory = Boolean(hasResume && platformChanged);
     const promptChanged = Boolean(hasResume && saved.promptHash && saved.promptHash !== this.promptHash);
-    const providerLabel = provider === 'qianwen-web' ? '千问' : provider === 'yuanbao-web' ? '元宝' : provider === 'zai' ? 'Z.AI' : provider === 'hy4' ? 'Hy4' : 'GLM';
-    const modelLabel = provider === 'yuanbao-web' ? 'DeepSeek思考' : provider === 'qianwen-web' ? qianwenModelLabel(eff.model) : eff.model;
-    const fromLabel = lastKey
-      ? (lastKey.startsWith('qianwen-web|') ? `千问 ${qianwenModelLabel(lastModel)}`
-        : lastKey.startsWith('yuanbao-web|') ? '元宝 DeepSeek思考' : lastKey.startsWith('zai|') ? `Z.AI ${lastModel}` : lastKey.startsWith('hy4|') ? `Hy4 ${lastModel}` : `GLM ${lastModel}`)
-      : '';
+    const modelLabelOf = (prov, model) => (prov === 'yuanbao-web' ? 'DeepSeek思考'
+      : prov === 'qianwen-web' ? qianwenModelLabel(model) : model);
+    const provLabel = providerLabel(provider);
+    const modelLabel = modelLabelOf(provider, eff.model);
+    let fromLabel = '';
+    if (lastKey) {
+      const cut = lastKey.indexOf('|');
+      const lp = lastKey.slice(0, cut);
+      const lm = lastKey.slice(cut + 1);
+      fromLabel = `${providerLabel(lp)} ${modelLabelOf(lp, lm)}`;
+    }
     this.log.info(
-      `群 ${cid} ⇄ ${providerLabel} ${hasResume ? (shortId(resumeId || resumeQianwenSessionId || resumeYuanbaoConversationId) || `对话 ${resumeDialog.length} 条`) : '（新建）'}`
+      `群 ${cid} ⇄ ${provLabel} ${hasResume ? (shortId(resumeId || resumeQianwenSessionId || resumeYuanbaoConversationId) || `对话 ${resumeDialog.length} 条`) : '（新建）'}`
       + ` · 模型 ${modelLabel} · 思考 ${eff.thinking}`
-      + (platformChanged ? ` · 切换（${fromLabel} → ${providerLabel} ${modelLabel}）` : '')
+      + (platformChanged ? ` · 切换（${fromLabel} → ${provLabel} ${modelLabel}）` : '')
       + (rejoinHistory ? '，续接对应会话并补记最近群聊' : promptChanged ? ' · 提示词已更新，下轮补发设定' : '')
       + (!hasResume && !platformChanged ? ' · 首轮会注入完整设定' : ''),
     );
@@ -913,9 +1024,9 @@ export class XCAIBot {
         ...this.config,
         mainProvider: provider,
         thinking: eff.thinking,
-        model: provider === 'chatglm' ? eff.model : (this.config.model || 'glm-5.4'),
-        zaiModel: provider === 'zai' ? eff.model : (this.config.zaiModel || 'glm-4.7-flash'),
-        hy4Model: provider === 'hy4' ? eff.model : (this.config.hy4Model || 'Hy4-flash'),
+        // GLM 网页通道用 chatglmModel/eff.model；AMD 用 amdModel；不要把 AMD 的全局模型误传给 chatglm
+        model: provider === 'chatglm' ? eff.model : (this.config.chatglmModel || 'glm-5.4'),
+        amdModel: provider === 'amd' ? eff.model : (this.config.model || AMD_DEFAULT_MODEL),
         qianwenModel: provider === 'qianwen-web' ? eff.model : (this.config.qianwenModel || 'tongyi-qwen38-flash-model'),
         resumeConversationId: resumeId,
         resumeQianwenSessionId,
@@ -926,6 +1037,7 @@ export class XCAIBot {
         promptChanged,
         qianwenClient: this.qianwenClient,
         yuanbaoClient: this.yuanbaoClient,
+        amdLimiter: this.amdLimiter,
       },
       (...a) => this.log.info(`群 ${cid}`, ...a),
     );
@@ -1201,23 +1313,21 @@ export class XCAIBot {
     try {
       const { readFile } = await import('node:fs/promises');
       const text = await readFile(this.config.stateFile, 'utf8');
-      this.state = JSON.parse(text);
+      // 旧版 state 在这里统一迁移到 schemaVersion 2（zai|* / hy4|* 槽位与旧模型全部归一/丢弃）
+      this.state = migrateState(JSON.parse(text));
     } catch { /* 首次运行无状态文件 */ }
     if (!this.state || typeof this.state !== 'object') this.state = {};
+    this.state.schemaVersion = SCHEMA_VERSION;
     if (!this.state.sessions || typeof this.state.sessions !== 'object') this.state.sessions = {};
     if (!this.state.groupSettings || typeof this.state.groupSettings !== 'object') this.state.groupSettings = {};
   }
 
   // ------------------------------------------------------------------ 每群模型设置
-  /** 某群的控制台设置：{enabled, provider(auto|qianwen-web|yuanbao-web|zai|hy4|chatglm), model, thinking} */
+  /** 某群的控制台设置：{enabled, provider(auto|amd|chatglm|qianwen-web|yuanbao-web), model, thinking} */
   getGroupSettings(cid) {
     const raw = this.state?.groupSettings?.[String(cid)] || {};
-    const p = String(raw.provider || '').trim().toLowerCase();
-    const provider = (p === 'qianwen-web' || p === 'qianwen' || p === 'qwen-web') ? 'qianwen-web'
-      : (p === 'yuanbao-web' || p === 'yuanbao' || p === 'yb') ? 'yuanbao-web'
-        : (p === 'zai' || p === 'z.ai' || p === 'z-ai') ? 'zai'
-          : (p === 'hy4' || p === 'hy4-flash' || p === 'amd' || p === 'radeon') ? 'hy4'
-            : (p === 'chatglm' || p === 'glm') ? 'chatglm' : 'auto';
+    // 别名归一（glm→chatglm、hy4/zai→amd 等），未知值按 auto 处理
+    const provider = normalizeProviderId(raw.provider, { allowAuto: true, fallback: 'auto' });
     return {
       enabled: raw.enabled !== false,
       provider,
@@ -1231,19 +1341,16 @@ export class XCAIBot {
   resolveGroupConfig(cid) {
     const gs = this.getGroupSettings(cid);
     let provider = gs.provider === 'auto' ? this.mainProvider : gs.provider;
-    if (provider === 'qianwen-web' && !this.qianwenReady) provider = 'chatglm';
-    if (provider === 'yuanbao-web' && !this.yuanbaoReady) provider = 'chatglm';
-    if (provider === 'zai' && !this.zaiReady) provider = 'chatglm';
-    if (provider === 'hy4' && !this.hy4Ready) provider = 'chatglm';
+    // 网页通道缺凭证时回退到可用通道；AMD 保持 amd（由控制台明确显示未配置 Key，不静默改走网页）
+    if (provider === 'qianwen-web' && !this.qianwenReady) provider = this.chatglmReady ? 'chatglm' : 'amd';
+    if (provider === 'yuanbao-web' && !this.yuanbaoReady) provider = this.chatglmReady ? 'chatglm' : 'amd';
     const model = provider === 'qianwen-web'
       ? (gs.model || this.config.qianwenModel || 'tongyi-qwen38-flash-model')
       : provider === 'yuanbao-web'
         ? (gs.model || this.config.yuanbaoChatModelId || 'deep_seek')
-        : provider === 'zai'
-          ? (gs.model || this.config.zaiModel || 'glm-4.7-flash')
-          : provider === 'hy4'
-            ? (gs.model || this.config.hy4Model || 'Hy4-flash')
-            : (gs.model || this.config.model || 'glm-5.4');
+        : provider === 'amd'
+          ? (gs.model || this.config.model || AMD_DEFAULT_MODEL)
+          : (gs.model || this.config.chatglmModel || 'glm-5.4');
     const savedThinking = normalizeThinkingLevel(this.state?.sessions?.[String(cid)]?.thinking) || '';
     const thinking = gs.thinking || savedThinking || normalizeThinkingLevel(this.config.thinking) || 'fast';
     return { ...gs, provider, model, thinking };
@@ -1258,14 +1365,13 @@ export class XCAIBot {
       next.enabled = !(patch.enabled === false || /^(false|0|no|off)$/i.test(String(patch.enabled).trim()));
     }
     if (patch.provider !== undefined) {
-      const p = String(patch.provider || 'auto').trim().toLowerCase();
-      if (p === 'auto' || p === 'inherit' || p === '') next.provider = 'auto';
-      else if (p === 'qianwen-web' || p === 'qianwen' || p === 'qwen-web' || p === 'tongyi') next.provider = 'qianwen-web';
-      else if (p === 'yuanbao-web' || p === 'yuanbao' || p === 'yb') next.provider = 'yuanbao-web';
-      else if (p === 'zai' || p === 'z.ai' || p === 'z-ai') next.provider = 'zai';
-      else if (p === 'hy4' || p === 'hy4-flash' || p === 'amd' || p === 'radeon') next.provider = 'hy4';
-      else if (p === 'chatglm' || p === 'glm') next.provider = 'chatglm';
-      else throw new Error('provider 只能是 auto / qianwen-web / yuanbao-web / zai / hy4 / chatglm');
+      const pl = String(patch.provider ?? 'auto').trim().toLowerCase();
+      if (pl === '' || pl === 'auto' || pl === 'inherit' || pl === 'default') next.provider = 'auto';
+      else {
+        const norm = normalizeProviderId(pl, { fallback: '' });
+        if (!norm) throw new Error('provider 只能是 auto / amd / chatglm / qianwen-web / yuanbao-web');
+        next.provider = norm;
+      }
     }
     if (patch.model !== undefined) {
       const m = String(patch.model || '').trim();
@@ -1314,20 +1420,19 @@ export class XCAIBot {
         const prov = b.provider || 'chatglm';
         const isQianwen = prov === 'qianwen-web';
         const isYuanbao = prov === 'yuanbao-web';
-        const isCompat = prov === 'zai' || prov === 'hy4';
+        const isAmd = prov === 'amd';
         const modelNow = this._backendModel(b)
           || (isQianwen ? (this.config.qianwenModel || 'tongyi-qwen38-flash-model')
             : isYuanbao ? (this.config.yuanbaoChatModelId || 'deep_seek')
-              : prov === 'zai' ? (this.config.zaiModel || 'glm-4.7-flash')
-                : prov === 'hy4' ? (this.config.hy4Model || 'Hy4-flash')
-                  : (this.config.model || 'glm-5.4'));
+              : isAmd ? (this.config.model || AMD_DEFAULT_MODEL)
+                : (this.config.chatglmModel || 'glm-5.4'));
         const platformKey = `${prov}|${modelNow}`;
         const now = new Date().toISOString();
         const prevPlatformSessions = (prev.platformSessions && typeof prev.platformSessions === 'object')
           ? prev.platformSessions : {};
         const platformSessions = { ...prevPlatformSessions };
-        if (isCompat) {
-          // 无状态后端（Z.AI / Hy4）：把进程内 dialog 历史整份落盘到该「平台|模型」槽位，
+        if (isAmd) {
+          // 无状态后端（AMD）：把进程内 dialog 历史整份落盘到「amd|模型」槽位，
           // 切走再切回来时能恢复上下文（否则每次切回都像新开对话）。
           const dialog = typeof b.exportDialog === 'function' ? b.exportDialog() : [];
           platformSessions[platformKey] = {
@@ -1353,7 +1458,7 @@ export class XCAIBot {
           aiProvider: prov,
           aiModel: modelNow,
           // 各家的会话 id 分开存：切换模型不会把另一家的会话记录冲掉
-          glmConversationId: (isQianwen || isYuanbao || isCompat) ? (prev.glmConversationId || '') : (b.conversationId || ''),
+          glmConversationId: (isQianwen || isYuanbao || isAmd) ? (prev.glmConversationId || '') : (b.conversationId || ''),
           qianwenSessionId: isQianwen ? (b.conversationId || '') : (prev.qianwenSessionId || ''),
           qianwenParentReqId: isQianwen ? (b.parentId || '') : (prev.qianwenParentReqId || ''),
           yuanbaoConversationId: isYuanbao ? (b.conversationId || '') : (prev.yuanbaoConversationId || ''),
@@ -1368,6 +1473,7 @@ export class XCAIBot {
         delete sessions[id].qwenParentId;
       }
       const state = {
+        schemaVersion: SCHEMA_VERSION,
         lastIds: this.state.lastIds || {},
         // 私聊宣传已发记录：重启后不再重发
         welcomed: this.state.welcomed || {},
@@ -1381,6 +1487,7 @@ export class XCAIBot {
       await mkdir(dirname(this.config.stateFile), { recursive: true });
       await writeFile(this.config.stateFile, JSON.stringify(state, null, 2), 'utf8');
       // 回写内存 state：下次 saveState 继承到最新值（否则切换/清空后又被磁盘旧值带偏）
+      this.state.schemaVersion = SCHEMA_VERSION;
       this.state.sessions = sessions;
       this.state.updatedAt = state.updatedAt;
       this._stateDirty = true;
@@ -1398,7 +1505,8 @@ export class XCAIBot {
 export const RUNTIME_CONFIG_KEYS = [
   'echoLimit', 'echoWindowMs', 'batchMs', 'multiMsgDelayMs',
   'rateLimitCooldownMs', 'rateLimitMaxCooldownMs', 'guardCooldownMs',
-  'isNetworking', 'thinking', 'model',
+  'chatglmNetworking', 'thinking', 'model', 'chatglmModel',
+  'amdTimeout', 'amdConcurrency', 'amdMinIntervalMs', 'amdMaxRetries', 'amdFallbackModels',
 ];
 
 export function runtimeConfigFile(config) {
@@ -1413,8 +1521,10 @@ export function loadRuntimeOverrides(config) {
     const raw = JSON.parse(readFileSync(file, 'utf8'));
     const out = {};
     for (const k of RUNTIME_CONFIG_KEYS) {
-      if (raw[k] !== undefined) out[k] = raw[k];
+      if (raw[k] !== undefined) out[k] = k === 'amdFallbackModels' && Array.isArray(raw[k]) ? [...raw[k]] : raw[k];
     }
+    // 兼容旧 runtime.json 里的 isNetworking 键 → 内部统一 chatglmNetworking
+    if (out.chatglmNetworking === undefined && raw.isNetworking !== undefined) out.chatglmNetworking = raw.isNetworking;
     return Object.keys(out).length ? out : null;
   } catch { return null; }
 }
@@ -1485,6 +1595,40 @@ export class Session {
     this._batchTimer = null;
     this._batchStartedAt = 0;
     this._batchWaiters = [];
+    // 运行期观测（控制台用）
+    this.processingSince = 0;
+    this.lastLatencyMs = 0;
+    this.lastSuccessAt = 0;
+    this.lastError = '';
+    this.lastErrorAt = 0;
+    this.lastModelUsed = backend?.model || backend?.config?.model || '';
+    this.lastProvider = backend?.provider || '';
+    this.lastFallback = false;
+    this.rateLimitCount = 0;
+    this._fallbackActive = false;
+    this._fallbackEverUsed = false;
+    this.fallbackCount = 0;
+    this._lastFallback = null;
+    this.tokens = { prompt: 0, completion: 0, reasoning: 0, total: 0 };
+    this.lastTokens = null;
+  }
+
+  /** 累加 token 用量（仅 AMD 等 OpenAI 兼容接口能拿到 usage） */
+  _addUsage(usage) {
+    if (!usage || typeof usage !== 'object') return;
+    const t = this.tokens || (this.tokens = { prompt: 0, completion: 0, reasoning: 0, total: 0 });
+    t.prompt += Number(usage.promptTokens || 0) || 0;
+    t.completion += Number(usage.completionTokens || 0) || 0;
+    t.reasoning += Number(usage.reasoningTokens || 0) || 0;
+    t.total += Number(usage.totalTokens || 0) || 0;
+    if (usage.promptTokens || usage.completionTokens || usage.totalTokens) this.lastTokens = { ...usage };
+  }
+
+  /** 日志/控制台用的提供方标签（AMD 带模型名） */
+  _providerTag() {
+    const p = this.backend?.provider || 'chatglm';
+    const base = providerLabel(p);
+    return p === 'amd' ? `${base} ${this.backend?.model || ''}`.trim() : base;
   }
 
   /**
@@ -1859,12 +2003,25 @@ export class Session {
         const ctx = p
           ? await Promise.race([p, new Promise((r) => { setTimeout(() => r(null), 4000).unref?.(); })])
           : null;
-        if (ctx) this.backend.setGroupContext?.(ctx);
+        if (ctx) {
+          this.backend.setGroupContext?.(ctx);
+          this.bot.groups?.updateFromContext?.(this.id, ctx);
+        }
       } catch {}
       // 只在这里拉一次历史：GLM 首轮随系统提示词一起发，之后由 GLM 会话自己维护上下文
       try {
         const history = await this.bot.driver?.getMessages?.(this.id, this.bot.config.historyLimit);
         if (Array.isArray(history) && history.length) this.backend.setHistoryFromMessages(history);
+      } catch {}
+      // 群资料（真实群名/头像/人数）落进 state：控制台无需再等 driver 就能展示
+      try {
+        const prof = this.bot.groups?.get?.(this.id);
+        if (prof?.title || prof?.avatarUrl) {
+          const saved = this.bot.state?.sessions?.[this.id] || (this.bot.state.sessions[this.id] = {});
+          if (prof.title) saved.title = prof.title;
+          if (prof.avatarUrl) saved.avatarUrl = prof.avatarUrl;
+          if (prof.memberCount) saved.memberCount = prof.memberCount;
+        }
       } catch {}
       // 本群机器人角色（管理员工具门禁 + 每轮状态提示）：最多等 3 秒，查不到不拖首条回复
       try {
@@ -1951,6 +2108,7 @@ export class Session {
       return;
     }
     this.processing = true;
+    this.processingSince = Date.now();
     let batch = [];
     try {
       await this._ensureInitialized();
@@ -2015,7 +2173,7 @@ export class Session {
       let answer = await this._ask(offlinePrefix + question, false, { images });
       this._rateLimitedUntil = 0; // 成功一次就解除冷却
       this._resetRateLimitState(); // 退避计数 + 断流提示标记一并清零
-      this.log.info(`← ${this.backend?.provider === 'qianwen-web' ? '千问' : this.backend?.provider === 'yuanbao-web' ? '元宝' : this.backend?.provider === 'zai' ? 'Z.AI' : this.backend?.provider === 'hy4' ? 'Hy4' : 'GLM'} ${((Date.now() - t0) / 1000).toFixed(1)}s · ${String(answer).length} 字 · ${preview(answer, 140)}`);
+      this.log.info(`← ${this._providerTag()} ${((Date.now() - t0) / 1000).toFixed(1)}s · ${String(answer).length} 字 · ${preview(answer, 140)}`);
 
       // 3) 工具调用循环（Scratch: repeatUntil(size(分词) < 2)）
       // 原版每轮开头先判断分词长度：<2 时整个循环体都不执行，最终回复只发一次。
@@ -2162,7 +2320,7 @@ export class Session {
         const toolContext = resultParts.join('\n');
         t0 = Date.now();
         answer = await this._ask(toolContext, true);
-        this.log.info(`← ${this.backend?.provider === 'qianwen-web' ? '千问' : this.backend?.provider === 'yuanbao-web' ? '元宝' : this.backend?.provider === 'zai' ? 'Z.AI' : this.backend?.provider === 'hy4' ? 'Hy4' : 'GLM'} 续问 ${((Date.now() - t0) / 1000).toFixed(1)}s · ${String(answer).length} 字 · ${preview(answer, 120)}`);
+        this.log.info(`← ${this._providerTag()} 续问 ${((Date.now() - t0) / 1000).toFixed(1)}s · ${String(answer).length} 字 · ${preview(answer, 120)}`);
         rounds += 1;
       }
       if (rounds >= this.bot.config.maxToolRounds) {
@@ -2216,14 +2374,17 @@ export class Session {
       await this.bot.saveState();
     } catch (e) {
       const msg = String(e.message || e);
-      if (/10061|\b429\b|请求过于频繁/.test(msg)) {
+      this.lastError = msg;
+      this.lastErrorAt = Date.now();
+      if (/10061|\b429\b|请求过于频繁|rate.?limit/i.test(msg)) {
         // 关键：这一批消息还没被模型看到 → 原样放回队列，恢复后一起补喂
         this.pending.unshift(...batch);
         this._downtimeCount += batch.filter((m) => !m._echo).length;
         this._rlCount += 1;
+        this.rateLimitCount += 1;
         const cool = this._backoffCooldownMs();
         this._rateLimitedUntil = Date.now() + cool;
-        this.log.warn(`chatglm 限流（第 ${this._rlCount} 次）：${batch.length} 条消息已收回队列，${Math.round(cool / 1000)}s 后重试 · ${preview(msg, 100)}`);
+        this.log.warn(`${this._providerTag()} 限流（第 ${this._rlCount} 次）：${batch.length} 条消息已收回队列，${Math.round(cool / 1000)}s 后重试 · ${preview(msg, 100)}`);
         // 收回去的如果全是自己的回声续发，没必要在群里喊"缓一下"——
         // 真人不会为自己没说完的话向群里道歉；等冷却结束静默补发即可。
         const hasRealMsg = this.pending.some((m) => !m._echo);
@@ -2235,13 +2396,16 @@ export class Session {
           this._rateLimitedUntil = Date.now() + Math.min(cool, 8000);
         }
         this._scheduleRetry();
-      } else if (/4016|40102|40103|token/i.test(msg)) {
+      } else if (this.backend?.provider === 'chatglm' && /4016|40102|40103|token/i.test(msg)) {
         this.log.error(`GLM 凭证失效，需要重新导入 refresh_token：${preview(msg, 160)}`);
+      } else if (this.backend?.provider === 'amd' && (e.code === 'auth' || /鉴权失败|HTTP 40[13]/.test(msg))) {
+        this.log.error(`AMD GPU Cloud 鉴权失败（检查 XCAI_AMD_API_KEY）：${preview(msg, 160)}`);
       } else {
         this.log.error('处理消息出错:', e.stack || msg);
       }
     } finally {
       this.processing = false;
+      this.processingSince = 0;
       // 处理期间若又来了新消息，继续处理（Scratch 主循环下一帧会看到）；
       // 但限流冷却期内不能立刻重试，否则只会一串 429 打过去。
       if (this.pending.length) {
@@ -2252,35 +2416,121 @@ export class Session {
   }
 
   async _ask(text, skipWorldUpdate, options = {}) {
-    // GLM 会话自带上下文，不再每轮重新注入群聊历史（skipWorldUpdate 仅保留以兼容原调用签名）
+    // GLM/千问/元宝会话自带上下文；AMD 由后端维护 dialog；skipWorldUpdate 仅为兼容原调用签名
+    const b = this.backend;
+    const provider = b?.provider || 'chatglm';
+    const model = this.bot._backendModel(b) || '';
+    const t0 = Date.now();
     try {
-      return await this.backend.ask(text, options);
+      const reply = await b.ask(text, options);
+      const latencyMs = Date.now() - t0;
+      const usage = b?.client?.lastUsage || null;
+      this.lastLatencyMs = latencyMs;
+      this.lastSuccessAt = Date.now();
+      this.lastError = '';
+      this.lastProvider = provider;
+      this.lastModelUsed = b.lastModelUsed || model;
+      this.lastFallback = false;
+      this._addUsage(usage);
+      this.bot._recordModelStat(provider, model, { ok: true, latencyMs, usage });
+      this.bot._emitEvent('model.ok', {
+        sessionId: this.id, provider, model, latencyMs,
+        tokens: usage?.totalTokens || 0,
+      });
+      return reply;
     } catch (e) {
-      // 主对话限流（429/10061）→ 有降级通道就用免费模型顶一轮，群里无感知；
-      // 降级也失败则把原错误抛回去，走原有的"收回队列 + 冷却补喂"流程（不丢消息）。
-      const fb = this.bot.fallback;
       const emsg = String(e.message || e);
-      const mainDown = RATE_LIMIT_RE.test(emsg) || /鉴权失败|HTTP 401/.test(emsg)
-        || this.backend?.provider === 'qianwen-web' || this.backend?.provider === 'yuanbao-web'
-        || this.backend?.provider === 'zai' || this.backend?.provider === 'hy4';
-      if (fb?.available && mainDown) {
-        this.log.warn(`主模型限流/异常（${preview(emsg, 80)}），降级到备用通道 ${fb.models.join('→')} 顶一轮`);
-        let history = [];
-        try { history = await this.getRecentMessages(20); } catch { /* 拿不到历史就裸奔 */ }
-        try {
-          const t0 = Date.now();
-          // 主轮（真人消息在队列）必须回应；回声轮保持 SILENCE 规则
-          const reply = await fb.chat(this.backend.composeFallbackMessages(text, { history, allowSilence: skipWorldUpdate }));
-          this.log.info(`← 降级 ${fb.lastModelUsed || fb.models[0]} ${((Date.now() - t0) / 1000).toFixed(1)}s · ${String(reply).length} 字 · ${preview(reply, 100)}`);
-          // 记下来，下一轮主模型恢复时把这段语境补回去（防失忆）
-          this.backend.noteFallbackExchange(text, reply);
-          return reply;
-        } catch (fbErr) {
-          this.log.warn(`降级也失败（${preview(String(fbErr.message), 80)}），转原有冷却流程`);
-          throw e;
-        }
+      const code = e?.code || '';
+      const rateLimited = code === 'rate_limit' || RATE_LIMIT_RE.test(emsg);
+      this.lastError = emsg;
+      this.lastErrorAt = Date.now();
+      this.bot._recordModelStat(provider, model, {
+        ok: false, latencyMs: Date.now() - t0, rateLimited, error: emsg,
+      });
+      this.bot._emitEvent('model.error', {
+        sessionId: this.id, provider, model, code, rateLimited, error: emsg.slice(0, 300),
+      });
+      // 主模型异常 → 用 AMD API 模型（默认 GLM-5.3-Flash）自动降级顶一轮；网页通道仅可手动选，绝不进自动降级
+      const fb = this.bot.fallback;
+      const mainDown = provider === 'amd'
+        ? (['rate_limit', 'auth', 'timeout', 'network', 'server', 'circuit_open'].includes(code)
+          || rateLimited || /鉴权失败|HTTP 40[13]/.test(emsg))
+        : (provider === 'qianwen-web' || provider === 'yuanbao-web')
+          ? true
+          : (rateLimited || /鉴权失败|HTTP 401|4016|40102|40103/.test(emsg));
+      if (!fb?.available || !mainDown) throw e;
+      this.log.warn(`主模型异常（${preview(emsg, 80)}），降级到 AMD ${fb.models.join('→')} 顶一轮`);
+      let history = [];
+      try { history = await this.getRecentMessages(20); } catch { /* 拿不到历史就裸奔 */ }
+      // 降级目标固定是 AMD：提示词按 AMD 的能力画像重算（无自带联网、支持视觉）
+      const desc = providerDescriptor('amd');
+      const caps = {
+        vision: desc.vision, builtinNetworking: desc.builtinNetworking,
+        stateful: desc.stateful, autoFallback: desc.autoFallback,
+      };
+      const ft0 = Date.now();
+      this._fallbackActive = true;
+      try {
+        // 主轮（真人消息在队列）必须回应；回声轮保持 SILENCE 规则
+        const messages = provider === 'amd'
+          // 主模型本身就是 AMD（无状态对话）：沿用它的完整上下文（设定 + 对话历史）
+          ? b.composeFallbackMessages(text, {
+            history: [...(b.dialog || []).map((m) => `${m.role === 'assistant' ? (this.bot.config.name || 'XCAI') : '群友'}：${m.content}`), ...history],
+            allowSilence: skipWorldUpdate, capabilities: caps,
+          })
+          : b.composeFallbackMessages(text, {
+            history, allowSilence: skipWorldUpdate, capabilities: caps,
+          });
+        const reply = await fb.chat(messages, {
+          images: options.images || [],
+          thinking: b?.thinking,
+        });
+        const fbLatency = Date.now() - ft0;
+        const fbModel = fb.lastModelUsed || fb.models[0];
+        this._fallbackActive = false;
+        this._fallbackEverUsed = true;
+        this.lastFallback = true;
+        this.lastProvider = 'amd';
+        this.lastModelUsed = fbModel;
+        this.lastSuccessAt = Date.now();
+        this.lastLatencyMs = fbLatency;
+        this.fallbackCount += 1;
+        this._lastFallback = {
+          at: Date.now(), from: `${provider}|${model}`, to: `amd|${fbModel}`,
+          reason: emsg.slice(0, 200),
+        };
+        this.bot._fallbackCount += 1;
+        this.bot._lastFallback = { sessionId: this.id, ...this._lastFallback };
+        this._addUsage(fb.lastUsage);
+        this.bot._recordModelStat('amd', fbModel, {
+          ok: true, latencyMs: fbLatency, fallback: true, usage: fb.lastUsage,
+        });
+        this.bot._emitEvent('fallback', {
+          sessionId: this.id, from: `${provider}|${model}`, to: `amd|${fbModel}`,
+          latencyMs: fbLatency, reason: emsg.slice(0, 200),
+        });
+        // 记下这条回复来自降级模型：控制台聊天记录里标「降级回答」
+        const fbList = this.bot._fallbackReplies.get(String(this.id)) || [];
+        fbList.push({ at: Date.now(), model: fbModel, text: preview(reply, 120) });
+        if (fbList.length > 20) fbList.shift();
+        this.bot._fallbackReplies.set(String(this.id), fbList);
+        this.log.info(`← 降级 AMD ${fbModel} ${(fbLatency / 1000).toFixed(1)}s · ${String(reply).length} 字 · ${preview(reply, 100)}`);
+        // 记下来，下一轮主模型恢复时把这段语境补回去（防失忆）
+        if (typeof b.noteFallbackExchange === 'function') b.noteFallbackExchange(text, reply);
+        return reply;
+      } catch (fbErr) {
+        this._fallbackActive = false;
+        const fbModel = fb.lastModelUsed || fb.models[0];
+        this.bot._recordModelStat('amd', fbModel, {
+          ok: false, latencyMs: Date.now() - ft0, fallback: true,
+          rateLimited: fbErr?.code === 'rate_limit', error: fbErr?.message || String(fbErr),
+        });
+        this.bot._emitEvent('fallback.error', {
+          sessionId: this.id, model: fbModel, error: String(fbErr?.message || fbErr).slice(0, 300),
+        });
+        this.log.warn(`降级也失败（${preview(String(fbErr?.message || fbErr), 80)}），转原有冷却流程`);
+        throw e;
       }
-      throw e;
     }
   }
 
@@ -2361,22 +2611,11 @@ export class Session {
    */
   async _prepareImages(items) {
     const out = [];
-    const forQianwen = this.backend?.provider === 'qianwen-web';
-    const forYuanbao = this.backend?.provider === 'yuanbao-web';
-    const forZai = this.backend?.provider === 'zai';
-    // hy4 走下面的通用下载分支（if (this.backend?.provider === 'hy4') 返回 {buffer}）
-    if (forZai) {
-      // Z.AI GLM-4.7-Flash 为纯文本模型（输入仅文本）：不必下载/上传，
-      // 只返回 unsupported 标记，由 ZaiBackend 提示模型「这轮有图但看不了，别装看见」。
-      const marked = items.map((it) => ({
-        unsupported: true,
-        url: typeof it === 'string' ? it : (it?.url || ''),
-        mime: '',
-        name: '',
-      }));
-      this.log.info(`本轮带图 ${marked.length} 张（Z.AI 纯文本模型不支持看图，仅提示模型别装看见）`);
-      return marked;
-    }
+    const prov = this.backend?.provider || 'chatglm';
+    const forQianwen = prov === 'qianwen-web';
+    const forYuanbao = prov === 'yuanbao-web';
+    const forAmd = prov === 'amd';
+    const forGlm = prov === 'chatglm';
     for (const item of items) {
       const url = typeof item === 'string' ? item : item.url;
       const thumb = typeof item === 'string' ? '' : item.thumb;
@@ -2409,7 +2648,7 @@ export class Session {
       }
       const baseMime = mime.split(';')[0].trim().toLowerCase();
       if (baseMime && !baseMime.startsWith('image/') && baseMime !== 'application/octet-stream') {
-        // 常见于鉴权失败时返回的登录页/错误页，别把它当图片传给 GLM
+        // 常见于鉴权失败时返回的登录页/错误页，别把它当图片传给模型
         this.log.warn(`下载到的不是图片（${baseMime}）：${shorten(used)}`);
         continue;
       }
@@ -2428,43 +2667,37 @@ export class Session {
           ] || '.png';
           name = `${name || 'image'}${ext}`;
         }
+        const imgMime = baseMime.startsWith('image/')
+          ? baseMime
+          : ({ png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', bmp: 'image/bmp' }[
+            (name.match(/\.([a-z0-9]+)$/i) || [])[1]?.toLowerCase() || ''
+          ] || 'image/png');
         if (forYuanbao) {
           // 元宝：把公网直链交给 YuanbaoWebClient 放进 multimedia
-          out.push({ url: used, mime: baseMime || 'image/jpeg', name });
+          out.push({ url: used, mime: imgMime, name });
           this.log.info(`图片已备好（元宝 multimedia）: ${name}（${(buf.length / 1024).toFixed(0)}KB, ${shorten(used)}）`);
           continue;
         }
-        if (forQianwen) {
-          // 千问国内版：保留原始字节，由 QianwenWebClient 内联成 data URL
-          const imgMime = baseMime.startsWith('image/')
-            ? baseMime
-            : ({ png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', bmp: 'image/bmp' }[
-              (name.match(/\.([a-z0-9]+)$/i) || [])[1]?.toLowerCase() || ''
-            ] || 'image/png');
+        if (forQianwen || forAmd) {
+          // 千问国内版 / AMD 视觉：保留原始字节，由客户端内联成 data URL（image_url）
           out.push({ buffer: buf, mime: imgMime, name, url: used });
-          this.log.info(`图片已备好（千问国内版内联）: ${name}（${(buf.length / 1024).toFixed(0)}KB, ${shorten(used)}）`);
+          this.log.info(`图片已备好（${forAmd ? 'AMD 视觉内联' : '千问国内版内联'}）: ${name}（${(buf.length / 1024).toFixed(0)}KB, ${shorten(used)}）`);
           continue;
         }
-        if (this.backend?.provider === 'hy4') {
-          // Hy4-flash 支持视觉：直接把原始字节交给 Hy4Backend，由它内联成 OpenAI image_url（data URL）
-          const imgMime = baseMime.startsWith('image/')
-            ? baseMime
-            : ({ png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', bmp: 'image/bmp' }[
-              (name.match(/\.([a-z0-9]+)$/i) || [])[1]?.toLowerCase() || ''
-            ] || 'image/png');
-          out.push({ buffer: buf, mime: imgMime, name, url: used });
-          this.log.info(`图片已备好（Hy4 视觉内联）: ${name}（${(buf.length / 1024).toFixed(0)}KB, ${shorten(used)}）`);
+        if (forGlm && this.bot.client) {
+          const up = await this.bot.client.uploadFile(buf, name);
+          if (up?.file_id) {
+            out.push(up);
+            this.log.info(`图片已上传 chatglm: ${up.file_id}（${(buf.length / 1024).toFixed(0)}KB, ${shorten(used)}）`);
+          } else {
+            this.log.warn(`图片上传未返回 file_id: ${JSON.stringify(up).slice(0, 200)}`);
+          }
           continue;
         }
-        const up = await this.bot.client.uploadFile(buf, name);
-        if (up?.file_id) {
-          out.push(up);
-          this.log.info(`图片已上传 chatglm: ${up.file_id}（${(buf.length / 1024).toFixed(0)}KB, ${shorten(used)}）`);
-        } else {
-          this.log.warn(`图片上传未返回 file_id: ${JSON.stringify(up).slice(0, 200)}`);
-        }
+        // 其它无视觉通道：标记不支持，后端会提示模型「看不了图，别装看见」
+        out.push({ unsupported: true, url: used, mime: imgMime, name });
       } catch (e) {
-        this.log.warn('图片上传 chatglm 失败:', e.message);
+        this.log.warn('图片准备失败:', e.message);
       }
     }
     this.log.info(`本批带图 ${out.length}/${items.length} 张`);

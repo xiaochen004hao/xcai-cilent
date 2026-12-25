@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 const DEFAULT_BASE = 'https://yuanbao.tencent.com';
 const DEFAULT_AGENT_ID = 'naQivTmsDa';
 const DEFAULT_PROJECT_ID = '14203b7b22a140109814d4b1cdeb4552';
-// DeepSeek 思考模式（用户明确只要思考模式，不要 Hy4、不要不思考的 deep_seek_v3）
+// 固定使用 DeepSeek 思考模式（deep_seek），不使用不思考的版本
 const DEFAULT_CHAT_MODEL_ID = 'deep_seek';
 const DEFAULT_MODEL = 'gpt_175B_0404';
 const DEFAULT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0';
