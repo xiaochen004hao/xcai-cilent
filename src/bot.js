@@ -12,7 +12,7 @@ import {
 } from './providers.js';
 import { createToolRunner } from './tools.js';
 import { createLogger, preview, shortId } from './logger.js';
-import { isGuardRefusal, humanizeMessageContent, cleanOutgoingText } from './format.js';
+import { isGuardRefusal, humanizeMessageContent, cleanOutgoingText, convertNativeToolCalls } from './format.js';
 import { mergeStates, syncWithRemote } from './statesync.js';
 import { GitHubGistStore } from './github-sync.js';
 import { readFileSync, existsSync } from 'node:fs';
@@ -132,6 +132,14 @@ export function splitBubbles(text, max = 12) {
 const INSTALL_EVENTS = new Set([
   'bot.installed', 'bot.install', 'bot.added', 'bot.installation.created',
   'group.bot.installed', 'group.bot.added', 'bot_installed',
+  'bot.enabled', 'bot.installation.updated', 'group.bot.enabled',
+]);
+
+/** "机器人被移出会话 / 停用 / 群被删除"的事件名：统一标记会话不可用（保留历史，仅停止访问） */
+const REMOVE_EVENTS = new Set([
+  'bot.removed', 'bot.uninstalled', 'bot.installation.deleted', 'bot.disabled',
+  'group.bot.removed', 'group.bot.disabled', 'bot_removed', 'group.deleted',
+  'conversation.deleted',
 ]);
 
 /** 图片扩展名（Kuke 的存储路径经常没有扩展名，所以这只能当辅助判断） */
@@ -352,6 +360,7 @@ export class XCAIBot {
       getOnlineUsers: () => this.driver?.getOnlineUsers?.() ?? '[]',
       getGroupInfo: (cid) => this.driver?.getConversationContext?.(cid) ?? null,
       getMembers: (cid) => this.driver?.getMembers?.(cid) ?? [],
+      getUser: (uid) => this.driver?.getUser?.(uid) ?? null,
       listGroupFiles: (cid, opts) => this.driver?.listGroupFiles?.(cid, opts) ?? [],
       communityApi: (method, p, opts) => this.driver?.communityApi?.(method, p, opts),
       runPythonTimeout: 2000,
@@ -1052,9 +1061,18 @@ export class XCAIBot {
   async _isGroupChat(conversationId) {
     if (this._groupCache === undefined) this._groupCache = new Map();
     if (this._groupCache.has(conversationId)) return this._groupCache.get(conversationId);
+    // 已有群资料（真实群名）：直接判定为群聊，不必再打接口
+    if (this.groups?.get?.(conversationId)?.title) {
+      this._groupCache.set(conversationId, true);
+      return true;
+    }
+    // 会话被标记不可用（机器人不在群/群已删除/被禁用）：不能把"查不到"缓存成"私聊"，
+    // 否则机器人重新进群后会被当成个人会话只发宣传、永远不回复
+    if (this.driver?.isConversationUnavailable?.(conversationId)) return false;
     let title = '';
     try { title = await this.driver?.getGroupTitle?.(conversationId) ?? ''; } catch {}
     const isGroup = Boolean(title);
+    if (!isGroup && this.driver?.isConversationUnavailable?.(conversationId)) return false;
     this._groupCache.set(conversationId, isGroup);
     return isGroup;
   }
@@ -1096,12 +1114,42 @@ export class XCAIBot {
       return;
     }
 
-    if (eventType === 'bot.removed' || eventType === 'group.member.removed') {
-      this.sessions.delete(conversationId);
+    // 会话可用性：
+    //  - 机器人被移出/卸载/停用/群被删（REMOVE_EVENTS）→ 立即标记不可用（保留历史让控制台能看到原因与次数），只停访问
+    //  - 普通群成员被移出（group.member.removed）→ 只有被移出的是机器人自己才算
+    //  - 其它来自该会话的 WS 事件 → 证明机器人此刻在群里，清掉历史不可用标记（可能之前是误判或已重新拉回）
+    if (REMOVE_EVENTS.has(eventType)) {
+      this.driver?.markConversationRemoved?.(conversationId, eventType);
+      const sess = this.sessions.get(conversationId);
+      if (sess) {
+        sess.pending = [];
+        this.sessions.delete(conversationId);
+      }
       this._groupCache?.delete(conversationId);
-      this.log.info(`机器人被移出会话 ${conversationId}，已卸载会话状态`);
+      const h = this.driver?.getConversationHealth?.(conversationId);
+      this.log.info(`机器人被移出/停用会话 ${conversationId}（${eventType}）：保留历史并标记不可用（累计 ${h?.totalFailures ?? 1} 次）`);
       this.log.groupEnd();
       return;
+    }
+    if (eventType === 'group.member.removed') {
+      const uid = event.user_id ?? event.member_id ?? event.removed_user_id ?? event.user?.id;
+      const meId = this.driver?.botUserId;
+      const isBot = uid != null && meId != null && Number(uid) === Number(meId);
+      if (isBot) {
+        this.driver?.markConversationRemoved?.(conversationId, eventType);
+        this.sessions.delete(conversationId);
+        this._groupCache?.delete(conversationId);
+        const h = this.driver?.getConversationHealth?.(conversationId);
+        this.log.info(`机器人被移出群 ${conversationId}（${eventType}）：保留历史并标记不可用（累计 ${h?.totalFailures ?? 1} 次）`);
+      } else {
+        this.log.info(`群成员被移出 群${conversationId} · 用户 #${uid ?? '?'}（机器人未受影响）`);
+      }
+      this.log.groupEnd();
+      return;
+    }
+    if (this.driver?.isConversationUnavailable?.(conversationId)) {
+      this.driver?.markConversationActive?.(conversationId, eventType);
+      this._groupCache?.delete(conversationId);
     }
 
     // 消息被撤回：自己刚发的被撤了就别接着自我续发了（否则对着空气连发）
@@ -1142,26 +1190,57 @@ export class XCAIBot {
       this.log.groupEnd();
       return;
     }
-    // 群友进群：服务端推 group.member.joined——包装成系统事件，让模型自己决定要不要打招呼
+    // 群友进群：服务端推 group.member.joined——把查到的资料（昵称/用户名/等级/头衔/CCW 号/简介）一起交给模型
     if (eventType === 'group.member.joined') {
-      // 事件只有 user_id，昵称查一下用户资料（查不到就用 id 占位）
-      let who = `用户${event.user_id ?? '?'}`;
-      if (event.user_id != null) {
-        try {
-          const u = await this.driver?.getUser?.(event.user_id);
-          who = u?.user?.nickname || u?.user?.username || u?.nickname || who;
-        } catch { /* 查不到就占位 */ }
+      const uid = event.user_id ?? event.user?.id ?? event.member?.user_id ?? event.member?.id;
+      let who = '新群友';
+      const bits = [];
+      let profile = null;
+      try {
+        if (uid != null) profile = await this.driver?.getUser?.(uid);
+      } catch { /* 查不到就只给 id */ }
+      const userObj = profile?.user || profile || {};
+      const evUser = event.user || event.member?.user || event.member || {};
+      const merged = { ...evUser, ...userObj };
+      who = merged.nickname || merged.display_name || merged.name || event.nickname || event.sender_display_name || `用户${uid ?? '?'}`;
+      if (uid != null) bits.push(`用户ID：${uid}`);
+      if (merged.username) bits.push(`用户名：@${merged.username}`);
+      if (merged.account_level != null) bits.push(`账号等级：Lv.${merged.account_level}`);
+      if (merged.profile_title) bits.push(`头衔：${merged.profile_title}`);
+      if (merged.profile_status || merged.presence_text) bits.push(`状态：${merged.presence_text || merged.profile_status}`);
+      if (merged.bio) bits.push(`简介：${String(merged.bio).replace(/\s+/g, ' ').slice(0, 100)}`);
+      if (merged.profile_tagline) bits.push(`签名：${String(merged.profile_tagline).slice(0, 60)}`);
+      if (merged.profile_location) bits.push(`位置：${merged.profile_location}`);
+      if (merged.profile_interests) bits.push(`兴趣：${String(merged.profile_interests).slice(0, 60)}`);
+      const oid = merged.ccw_student_oid;
+      if (oid || merged.ccw_name) {
+        const ccw = [];
+        if (merged.ccw_name) ccw.push(`昵称 ${merged.ccw_name}`);
+        if (oid) ccw.push(`CCW号 ${oid}`);
+        if (merged.ccw_follower_count != null) ccw.push(`粉丝 ${merged.ccw_follower_count}`);
+        if (merged.ccw_creation_count != null) ccw.push(`作品 ${merged.ccw_creation_count}`);
+        if (merged.ccw_like_count != null) ccw.push(`获赞 ${merged.ccw_like_count}`);
+        bits.push(`CCW：${ccw.join('，')}`);
       }
+      if (merged.is_bot) bits.push('是机器人账号');
+      if (merged.birthday && merged.is_birthday_today) bits.push(`今天生日（${merged.birthday}）`);
+      const extra = bits.length ? `（${bits.join('；')}）` : '';
+      const joinedAt = event.joined_at || event.created_at || '';
       const session = this.getSession(conversationId);
+      // 放进 _systemEvent：走 <系统事件> 包装（不再被当成"真人点名找它"，也不会在封锁/沉默判断里算作真人消息）
       await session.enqueue({
-        id: `joined-${event.user_id ?? Date.now()}-${Date.now()}`,
+        id: `joined-${uid ?? Date.now()}-${Date.now()}`,
         conversation_id: conversationId,
         sender_display_name: who,
-        content: `<系统事件>${who} 刚刚加入了本群。可以像真人一样打个招呼（一句话就够），也可以选择不说（输出 【SILENCE】）。别提"系统事件"。</系统事件>`,
+        sender_id: uid ?? null,
+        content: `<系统事件>新成员进群：${who}${extra}${joinedAt ? `，进群时间 ${String(joinedAt).slice(0, 19).replace('T', ' ')}` : ''}。`
+          + '这是新加入本群的群友，可以像真人一样自然地打个招呼（一句话就够，提到对方名字更亲切），也可以选择不说（输出 【SILENCE】）。'
+          + '不知道说什么可参考对方的资料/简介/CCW；需要更多信息可用 :[>user对方ID 或 :[>ccw对方ID 查。别提"系统事件"。</系统事件>',
         metadata: {},
+        _systemEvent: true,
         _interaction: true,
       });
-      this.log.info(`群友进群 ${who}(#${event.user_id ?? '?'})，已交给模型决定是否打招呼`);
+      this.log.info(`群友进群 ${who}(#${uid ?? '?'})${merged.username ? ` @${merged.username}` : ''}${merged.bio ? ` · ${preview(merged.bio, 30)}` : ''}，已交给模型决定是否打招呼`);
       this.log.groupEnd();
       return;
     }
@@ -1199,17 +1278,34 @@ export class XCAIBot {
     }
 
     // 按钮交互：群友点了机器人消息里的按钮/链接，把"谁点了什么"当作系统事件交给模型
-    if (eventType === 'message.interaction') {      const session = this.getSession(conversationId);
+    if (eventType === 'message.interaction') {
+      const session = this.getSession(conversationId);
       const label = String(event.label || event.action_id || event.component_id || '?').slice(0, 80);
-      const who = String(event.user_name || `用户${event.user_id ?? '?'}`);
+      const iuid = event.user_id ?? event.user?.id ?? null;
+      let iwho = String(event.user_name || event.user?.nickname || `用户${iuid ?? '?'}`);
+      let ibits = '';
+      if (iuid != null) {
+        try {
+          const got = await this.driver?.getUser?.(iuid);
+          const u = got?.user || got || {};
+          if (u.nickname) iwho = u.nickname;
+          const bits = [`用户ID：${iuid}`];
+          if (u.username) bits.push(`用户名：@${u.username}`);
+          if (u.account_level != null) bits.push(`Lv.${u.account_level}`);
+          if (u.profile_title) bits.push(`头衔：${u.profile_title}`);
+          ibits = `（${bits.join('；')}）`;
+        } catch { /* 查不到就只给昵称 */ }
+      }
       const verb = event.action === 'input' ? '通过按钮填写了' : '点击了';
       const value = event.value ? `，按钮携带的值是「${String(event.value).slice(0, 120)}」` : '';
       await session.enqueue({
         id: `interaction-${event.message_id ?? Date.now()}-${Date.now()}`,
         conversation_id: conversationId,
-        sender_display_name: who,
-        content: `<系统事件>${who} ${verb}你发的按钮「${label}」${value}。自然地回应这件事，别提"系统事件"三个字。</系统事件>`,
+        sender_display_name: iwho,
+        sender_id: iuid,
+        content: `<系统事件>${iwho}${ibits} ${verb}你发的按钮「${label}」${value}。自然地回应这件事，别提"系统事件"三个字。</系统事件>`,
         metadata: {},
+        _systemEvent: true,
         _interaction: true,
       });
       this.log.groupEnd();
@@ -1655,8 +1751,10 @@ export class Session {
           if (fmtTime && m.created_at) {
             try { t = fmtTime.format(new Date(m.created_at)); } catch { /* 保持原样 */ }
           }
-          // 带 #id：react 工具点表情要用它
-          return `#${m.id} ${t} ${isMe ? this.bot.config.name : name}：${body}`;
+          // #id 给 react 用；(#用户id) 给 user/avatar/ccw 等查人工具用
+          const sid = m.sender_id ?? m.sender?.id ?? null;
+          const who = !isMe && sid != null ? `${name}(#${sid})` : (isMe ? this.bot.config.name : name);
+          return `#${m.id} ${t} ${who}：${body}`;
         });
     } catch (e) {
       this.log.warn(`翻聊天记录失败: ${e.message}`);
@@ -2135,8 +2233,12 @@ export class Session {
           continue;
         }
         const name = msg.sender_display_name || msg.sender?.nickname || '?';
-        // 带 #消息id：模型要用它调用 :[>react 点表情（没有 id 它会拿用户 id 当消息 id，404）
-        question += `#${msg.id} ${name}：${humanizeMessageContent(msg)}\n\n`;
+        // #消息id 给 :[>react 用；(#用户id) 给 :[>user / :[>avatar / :[>ccw / :[>mute 等查人/管理工具用——
+        // 以前只给昵称，模型想查资料/发头像时不知道用户 ID，只能瞎试工具。
+        const sid = msg.sender_id ?? msg.sender?.id ?? null;
+        const isMe = sid != null && this.bot.driver?.botUserId != null && Number(sid) === Number(this.bot.driver.botUserId);
+        const who = !msg._echo && !isMe && sid != null && sid !== '' ? `${name}(#${sid})` : name;
+        question += `#${msg.id} ${who}：${humanizeMessageContent(msg)}\n\n`;
       }
       const echoCount = batch.filter((m) => m._echo).length;
       this.log.info(
@@ -2171,6 +2273,14 @@ export class Session {
 
       let t0 = Date.now();
       let answer = await this._ask(offlinePrefix + question, false, { images });
+      // 模型偶尔泄漏原生 function-call 文本（DSML/XML/JSON，如 <｜DSML｜invoke name="avatar">…）：
+      // 统一转成 :[> 工具标记交给正常工具链路，绝不让这种乱码原样发到群里
+      const native = convertNativeToolCalls(answer);
+      if (native.converted || native.calls.length) {
+        if (native.calls.length) this.log.info(`接住原生工具调用文本 → ${native.calls.map((x) => x.slice(0, 40)).join(' | ')}`);
+        if (native.text) this.log.info(`原生调用之外还有正文：${preview(native.text, 80)}`);
+        answer = native.calls.length ? `${native.text ? `${native.text}\n` : ''}${native.calls.join('\n')}` : native.text;
+      }
       this._rateLimitedUntil = 0; // 成功一次就解除冷却
       this._resetRateLimitState(); // 退避计数 + 断流提示标记一并清零
       this.log.info(`← ${this._providerTag()} ${((Date.now() - t0) / 1000).toFixed(1)}s · ${String(answer).length} 字 · ${preview(answer, 140)}`);

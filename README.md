@@ -18,7 +18,7 @@ npm install
 cp .env.example .env      # 填入 XCAI_AMD_API_KEY 与 XCAI_BOT_KEY
 npm start                 # 云端：KukeChat WebSocket + AMD GPU Cloud
 npm run demo -- "小明：@XCAI 你好"   # 本地一句话测试
-npm test                  # 全部单测（237+ 用例，不写生产 .state）
+npm test                  # 全部单测（259 用例，不写生产 .state）
 ```
 
 要求 Node.js ≥ 18。
@@ -176,6 +176,54 @@ npm test                  # 全部单测（237+ 用例，不写生产 .state）
 
 ---
 
+## 工具清单（模型可用）
+
+工具清单在 `assets/tools.txt`（静态提示词）与 `src/tools.js`（运行期说明）两处保持一致，按「选型指南」组织避免模型乱试：
+
+| 工具 | 作用 |
+| --- | --- |
+| `avatar` | **把某人的头像直接发到群里**（按昵称/用户名/用户ID/CCW号自动找到并发送；也接受直接图片 URL）。一步到位，不用模型自己拼链接 |
+| `user` | 查一个人的完整资料（昵称/用户名/ID 都行）：头像链接、在线、正在做、等级、简介/头衔/签名/位置/兴趣、CCW 号/主页/粉丝/作品/获赞/浏览、风纪委员、注册时间；本群成员附带群内角色/头衔/等级 |
+| `ccw` | 查某人的 CCW 社区名片：正在玩/创作什么、好友关系、共同好友/群数、CCW 数据 |
+| `search` | **统一搜索入口**：`:[>search类型:关键词`。类型：`用户` `成员` `群` `消息`（支持 `图片:` 等类别前缀与 `@用户ID/昵称` 发送者过滤）`动态`（热门+最新）`话题` `机器人` `组队` `学生` `帖子` `表情`；省略类型=综合搜站内用户+动态+CCW 学生/帖子 |
+| `getOnlineUsers` | 全平台在线用户：人数 + 名单（id、昵称、用户名、头衔、状态、等级、CCW 号、是否机器人） |
+| `groupInfo` / `members` / `history` / `files` | 本群信息 / 成员名单（含用户名、等级、CCW 号、简介）/ 最近记录 / 群文件搜索 |
+| `stickers` | 找表情包统一入口：本群自定义表情 + 收藏 + CCW 社区表情（返回图片直链，配 `sendSticker` 发群） |
+| `sendImage` / `sendSticker` / `react` / `recall` | 发网络图片 / 发表情包 / 消息表情回应 / 撤回自己的消息 |
+| `mute` / `kick` / `review` | 管理员工具（仅 <状态> 标明是本群管理员时可用）；`review` 列出待审批时会附申请人昵称/用户名/等级/CCW/简介 |
+| `thinking` / `getTime` / `runPython` | 调整自身思考档位 / 获取基准时间 / 执行 Python |
+
+**给模型的丰富上下文**
+- 每条群消息以 `#消息ID 昵称(#用户ID)：内容` 呈现（回显/自己是 `XCAI：…`），模型可以直接拿用户 ID 调 `avatar`/`user`/`ccw`/`mute`，拿消息 ID 调 `react`/`recall`。
+- `group.member.joined` 进群事件会先用 Bot API `GET /bot-api/users/{id}` 查出**昵称、用户名、账号等级、头衔、状态、简介、签名、位置、兴趣、CCW 号/昵称/粉丝/作品/获赞、是否机器人、生日**，再包装成 `<系统事件>`（`_systemEvent`，不会当真人消息）交给模型；按钮交互事件同样附带点击者的资料摘要。
+- 没有 KukeChat 用户令牌（`XCAI_KUKE_USERNAME/PASSWORD` 或 `XCAI_KUKE_USER_TOKEN`）时：`user`/`avatar`/`ccw` 走 Bot API（本群成员可用），`search用户` 退化到本群成员，`search消息` 退化到最近 100 条本地筛选；其余社区搜索给出「需要用户令牌」的可读提示，不会崩也不会编造。
+
+## 原生工具调用泄漏兜底（DSML / tool_call / JSON）
+
+DeepSeek-V4.1-Flash 在长上下文/工具较多的对话里偶尔不按 `:[>` 协议输出，而是吐出它训练里的原生 function-call 文本（实测：`<｜DSML｜ calls><｜DSML｜ invoke name="search"><｜DSML｜ parameter name="message">头像 @643</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>`，或 `<tool_call>{"name":"avatar","arguments":{"name":"…"}}</tool_call>`、整条 JSON `{"name":…,"arguments":…}`）。处理链路：
+
+1. **提示词强约束**：系统提示词明确「只能用 `:[>工具名参数`，不要输出 `<｜DSML｜invoke…>` / `<tool_call>` / JSON 原生调用」，并给出按场景选工具的速查表。
+2. **回复接住**（`src/bot.js` → `format.js: convertNativeToolCalls`）：`_ask` 拿到回复后立即识别 DSML / `<tool_call>` / 整条 JSON 调用，转换为标准的 `:[>工具名参数`（工具名做常见别名归一，JSON 参数扁平化成协议格式），再进入正常工具循环；调用之外的正文保留。
+3. **出站兜底**（`cleanOutgoingText`）：任何漏网的 DSML 包裹/片段都不会发到群里（宁可这条不发，也不发乱码）。
+4. 测试：`test/tools-live.test.mjs` 覆盖 DSML 两种形态、`<tool_call>`、JSON、正常文本不受影响，以及端到端「模型吐 DSML → 接住 → 执行 avatar → 头像真的发出、群里无乱码」。
+
+## 会话可用性：机器人被移出群 / 群删除 / 被禁用
+
+Kuke Bot API 对「机器人不在的会话」返回 `404 Bot is not installed in this conversation`，群被删时返回 `404 Conversation not found`，机器人被禁用时 `GET /conversations/{id}` 返回 `bot_enabled: false`（或 403）。以前每次刷新/工具调用都会打一次并刷 WARN；现在统一治理（`KukeDriver` 内 `conversationHealth`）：
+
+- **错误分类**：`api()` 把失败归类为 `bot_not_installed` / `conversation_not_found` / `bot_disabled` 等，带 `err.status / err.code / err.detail`。
+- **连续失败计数**：同一会话失败（无论来自控制台轮询、工具调用还是事件）按会话累计 `failCount`；1 次失败只记一条 warn，**连续 2 次**（`missingThreshold=2`）后标记为 `missing` / `disabled`。
+- **标记后冷却**：进入冷却（默认 10 分钟；到期后探测仍失败则退避翻倍，封顶 60 分钟）。冷却期内所有 `/bot-api/conversations/{id}...` 请求（`getConversationContext` / `getGroupTitle` / `getMembers` / `getMessages` / 发消息 / 工具调用）**在 `api()` 层直接短路**，不再请求上游、不再打告警；只留一条「会话 X 机器人不在该会话（连续 N 次…）：已停止主动查询 10 分钟」的说明。
+- **列表接口是权威清单**：`/bot-api/conversations` 一次返回机器人在的全部会话（含群名/头像/人数/类型）；`GroupProfiles.refreshMany` 先用它更新资料，清单里没有的历史会话才逐个确认（并同样走计数/冷却）。`bot.groups` 在控制台状态轮询时惰性刷新，冷却中的会话不触发任何上游请求。
+- **事件驱动更新**：`bot.removed` / `group.member.removed`（仅被移出者是机器人自己）/ `bot.disabled` / `group.deleted` 等事件 → 立即标记不可用（保留 state 历史）；收到该会话的其它 WS 事件或安装/重新启用事件（`bot.installed` / `bot.enabled` 等）→ 自动恢复。
+- **自动恢复**：冷却到期后再查成功、`/bot-api/conversations` 列表重新包含它、`bot_enabled` 回到 true，或控制台「重新检测」成功 → 记一条 info 恢复日志并恢复正常；累计不可用次数 `totalFailures` 保留用于展示。
+- **控制台展示**（`GET /api/status` 每个会话带 `link` + `conversationUnavailable`）：
+  - 群聊列表：不可用会话置灰，状态徽章「不可用」，预览显示原因 + 累计次数；筛选条多出「不可用 `N`」。
+  - 聊天区顶部：红色原因标签、冷却倒计时（每秒刷新，到期显示「即将自动重试」）、累计不可用次数、连续失败次数、历史消息条数、「重新检测」按钮；底部输入区被禁用并提示原因。
+  - 群详情抽屉：「会话可用性」区展示当前状态、原因、连续/累计次数、最近检测（含 HTTP 状态码）、下次自动重试时间，以及「重新检测」按钮。
+- **控制台 API**：`POST /api/sessions/:id/recheck` —— 清掉冷却后立刻重查一次；若仍失败直接确认不可用并重新进入冷却（不会因为只失败 1 次而卡在中间态）。`GET /api/sessions/:id/info` 对不可用会话不再请求上游，直接返回已有资料 + `link` / `linkReason` / `conversationUnavailable`。
+- `GET /api/status` 与 `/api/models` 不变；会话对象新增 `link`（`{status, unavailable, failCount, totalFailures, lastError, lastStatus, lastCheckedAt, missingSince, nextCheckAt, cooldownMs}`）与 `conversationUnavailable`。
+
 ## 目录结构
 
 ```
@@ -223,6 +271,7 @@ npm test
 - `test/providers.test.mjs`：注册表/别名、思考别名、`ApiLimiter`、`parseRetryAfterMs`、`migrateState`、配置 schema、`GroupProfiles`。
 - `test/config-schema.test.mjs`：配置热更新与 `runtime.json`、schema 校验、旧 state 加载/导入迁移、AST 守卫（运行期/前端无旧提供方字样）、`.env` 测试隔离、`RUNTIME_CONFIG_KEYS`。
 - `test/fallback.test.mjs`：网页主模型 429 → AMD 自动降级（能力画像正确、图片随行、降级补记、观测数据）、降级也失败走冷却。
+- `test/tools-search.test.mjs` / `test/tools-live.test.mjs`：`avatar` / `user` / `ccw` / `search`（统一搜索、消息 @发送者、无令牌退化）、消息带用户 ID、进群事件资料、会话可用性（连续 404 计数/冷却/恢复/列表清单/「重新检测」）。
 - `test/console.test.mjs` / `test/bot.test.mjs` / `test/prompt.test.mjs` / `test/context.test.mjs` / `test/thinking.test.mjs` / `test/qianwen.test.mjs` / `test/yuanbao.test.mjs` 等原有覆盖同步更新。
 
 ---

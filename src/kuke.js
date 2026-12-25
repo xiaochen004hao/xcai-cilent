@@ -5,6 +5,19 @@ import path from 'node:path';
 import { maskSecret, preview } from './logger.js';
 import { formatKukeMessage } from './format.js';
 
+/** 机器人被装进会话 / 重新启用的事件名（Kuke 不同版本叫法不一） */
+const INSTALL_EVENT_TYPES = new Set([
+  'bot.installed', 'bot.install', 'bot.added', 'bot.installation.created',
+  'group.bot.installed', 'group.bot.added', 'bot_installed', 'bot.enabled',
+  'bot.installation.updated', 'group.bot.enabled',
+]);
+/** 机器人被移出 / 卸载 / 停用的事件名 */
+const REMOVE_EVENT_TYPES = new Set([
+  'bot.removed', 'bot.uninstalled', 'bot.installation.deleted', 'bot.disabled',
+  'group.bot.removed', 'group.bot.disabled', 'bot_removed', 'group.deleted',
+  'conversation.deleted',
+]);
+
 /** 上传用：把「路径、Buffer 或 {buffer, filename}」统一成 { buffer, filename } */
 async function readUpload(file) {
   if (Buffer.isBuffer(file)) return { buffer: file, filename: 'upload.bin' };
@@ -41,6 +54,12 @@ export class KukeDriver {
     maxReconnectDelay = 300000,  // 退避上限 5 分钟
     probeInterval = 900000,      // 熔断后每 15 分钟探活一次（GET /bot-api/me）
     pingInterval = 25000,
+    // 会话不可用（机器人被移出群/群已解散/机器人被禁用）判定：
+    // 连续失败 missingThreshold 次后标记为不可用并进入退避冷却，期间不再请求上游、不再刷日志
+    missingThreshold = 2,
+    missingCooldownMs = 10 * 60 * 1000,
+    missingMaxCooldownMs = 60 * 60 * 1000,
+    now = () => Date.now(),
     fetchImpl,
     createSocket,
   } = {}) {
@@ -77,6 +96,225 @@ export class KukeDriver {
     this._authReason = '';
     this._probeTimer = null;
     this._convCache = new Map(); // cid -> { isGroup, title }
+    // 会话可用性状态：cid -> { status: 'active'|'missing'|'disabled', failCount, totalFailures, lastError, lastStatus, lastCheckedAt, missingSince, nextCheckAt, cooldownMs }
+    this.convMissingThreshold = Math.max(1, Number(missingThreshold) || 2);
+    this.convMissingCooldownMs = Math.max(1000, Number(missingCooldownMs) || 10 * 60 * 1000);
+    this.convMissingMaxCooldownMs = Math.max(this.convMissingCooldownMs, Number(missingMaxCooldownMs) || 60 * 60 * 1000);
+    this._convHealth = new Map();
+    this._now = typeof now === 'function' ? now : () => Date.now();
+  }
+
+  /** 从 /bot-api/... 路径里抽出会话 id（没有则返回 ''） */
+  _convIdFromPath(pathname = '') {
+    const m = String(pathname || '').match(/\/bot-api\/conversations\/([^/?#]+)(?:\/|$)/);
+    return m ? String(m[1]) : '';
+  }
+
+  // ---------------------------------------------------- 会话可用性（机器人被移出/群删除/被禁用）
+  _healthKey(cid) {
+    return String(cid ?? '').trim();
+  }
+
+  /** 查询某会话的可用性状态（只读快照；控制台/机器人逻辑用） */
+  getConversationHealth(conversationId) {
+    const key = this._healthKey(conversationId);
+    const base = {
+      cid: key, status: 'active', failCount: 0, totalFailures: 0,
+      lastError: '', lastStatus: 0, lastCheckedAt: 0, missingSince: 0, nextCheckAt: 0, cooldownMs: 0,
+    };
+    const h = this._convHealth.get(key);
+    return h ? { ...base, ...h } : base;
+  }
+
+  /**
+   * 会话当前是否处于不可用冷却期（missing / disabled 且未到 nextCheckAt）。
+   * 连续失败 1 次（active）不算不可用——下一次检查会确认是否达到阈值（连续 2 次才标记 missing）。
+   */
+  isConversationUnavailable(conversationId) {
+    const h = this._convHealth.get(this._healthKey(conversationId));
+    if (!h) return false;
+    if (h.status !== 'missing' && h.status !== 'disabled') return false;
+    const now = this._now();
+    return !h.nextCheckAt || now < h.nextCheckAt;
+  }
+
+  _isConvError(e) {
+    const st = Number(e?.status) || 0;
+    return st === 404 || st === 403 || e?.code === 'bot_not_installed' || e?.code === 'conversation_not_found' || e?.code === 'bot_disabled';
+  }
+
+  _markConvDisabled(key, reason = 'bot_enabled=false') {
+    const prev = this._convHealth.get(key) || { status: 'active', failCount: 0, totalFailures: 0 };
+    const now = this._now();
+    const changed = prev.status !== 'disabled';
+    const next = {
+      ...prev,
+      cid: key,
+      status: 'disabled',
+      failCount: Math.max(prev.failCount || 0, 1),
+      totalFailures: prev.totalFailures || 0,
+      lastError: `机器人已被禁用（${reason}）`,
+      lastStatus: 200,
+      lastCheckedAt: now,
+      missingSince: prev.missingSince || now,
+      cooldownMs: this.convMissingCooldownMs,
+      nextCheckAt: now + this.convMissingCooldownMs,
+    };
+    this._convHealth.set(key, next);
+    if (changed) {
+      this.log('warn', `会话 ${key} 机器人已被禁用（bot_enabled=false）：暂停处理该会话事件 ${Math.round(this.convMissingCooldownMs / 60000)} 分钟；重新启用后会自动恢复`);
+    }
+    return next;
+  }
+
+  /** 记录一次会话级失败：连续达到阈值后标记不可用并退避，之后重试继续失败则退避翻倍（封顶） */
+  _markConvFailure(conversationId, e, { quiet = false } = {}) {
+    const key = this._healthKey(conversationId);
+    if (!key) return null;
+    const now = this._now();
+    const prev = this._convHealth.get(key) || {
+      status: 'active', failCount: 0, totalFailures: 0, lastError: '', lastStatus: 0,
+      lastCheckedAt: 0, missingSince: 0, nextCheckAt: 0, cooldownMs: 0,
+    };
+    const threshold = this.convMissingThreshold;
+    const kind = e?.code === 'bot_disabled' ? 'disabled' : 'missing';
+    const failCount = (prev.failCount || 0) + 1;
+    const detail = String(e?.detail || e?.message || e || '').replace(/\s+/g, ' ').slice(0, 180);
+    const next = {
+      ...prev,
+      cid: key,
+      failCount,
+      totalFailures: (prev.totalFailures || 0) + 1,
+      lastError: String(e?.message || e || '').slice(0, 300),
+      lastStatus: Number(e?.status) || 0,
+      lastCheckedAt: now,
+    };
+    const reach = failCount >= threshold;
+    if (reach && prev.status !== kind) {
+      const cooldown = this.convMissingCooldownMs;
+      next.status = kind;
+      next.missingSince = prev.missingSince || now;
+      next.cooldownMs = cooldown;
+      next.nextCheckAt = now + cooldown;
+      this._convCache.delete(key);
+      if (!quiet) {
+        const why = kind === 'disabled' ? '机器人已被禁用（bot_enabled=false）' : `机器人不在该会话（连续 ${failCount} 次 ${e?.status || ''}：${detail}）`;
+        this.log('warn', `会话 ${key} ${why}：已停止主动查询 ${Math.round(cooldown / 60000)} 分钟（抑制重复告警；群可能已解散，或机器人被移出/停用）`);
+      }
+    } else if (reach) {
+      const cooldown = Math.min(this.convMissingMaxCooldownMs, Math.max(this.convMissingCooldownMs, prev.cooldownMs ? prev.cooldownMs * 2 : this.convMissingCooldownMs));
+      next.status = kind;
+      next.missingSince = prev.missingSince || now;
+      next.cooldownMs = cooldown;
+      next.nextCheckAt = now + cooldown;
+      this._convCache.delete(key);
+      this.log('debug', `会话 ${key} 仍不可用（第 ${failCount} 次：${detail}），下次探测 ${Math.round(cooldown / 60000)} 分钟后`);
+    } else if (prev.status === 'missing' || prev.status === 'disabled') {
+      // 冷却期外的单次失败（未达阈值不会再出现，这里保留状态）
+      next.status = prev.status;
+      next.nextCheckAt = prev.nextCheckAt || now + this.convMissingCooldownMs;
+    } else {
+      next.status = 'active';
+      next.nextCheckAt = 0;
+      if (!quiet) this.log('warn', `会话 ${key} 查询失败（${e?.status || '?'} ${detail}）· 连续失败 ${failCount}/${threshold} 次`);
+    }
+    this._convHealth.set(key, next);
+    return next;
+  }
+
+  /** 会话重新可访问（或机器人重新启用）：清掉不可用标记并记一条恢复日志 */
+  _markConvSuccess(conversationId, { botEnabled } = {}) {
+    const key = this._healthKey(conversationId);
+    if (!key) return;
+    const prev = this._convHealth.get(key);
+    if (botEnabled === false) {
+      this._markConvDisabled(key, 'bot_enabled=false');
+      return;
+    }
+    if (!prev) return;
+    const recovered = prev.status === 'missing' || prev.status === 'disabled';
+    if (recovered) {
+      this.log('info', `会话 ${key} 已恢复可访问（${prev.status === 'disabled' ? '机器人重新启用' : '机器人重新在群/会话存在'}；此前连续失败 ${prev.failCount} 次，冷却 ${Math.round((prev.cooldownMs || 0) / 60000)} 分钟）`);
+    }
+    if (recovered || prev.failCount || prev.totalFailures) {
+      // 保留 totalFailures（该会话累计不可用次数，控制台展示用），只清零连续失败计数
+      this._convHealth.set(key, {
+        ...prev, cid: key, status: 'active', failCount: 0, lastError: '', lastStatus: 0,
+        lastCheckedAt: this._now(), missingSince: 0, nextCheckAt: 0, cooldownMs: 0,
+      });
+    }
+  }
+
+  /** 收到机器人被移出/卸载事件：立即标记不可用并进入冷却（不删历史，只停止请求） */
+  markConversationRemoved(conversationId, reason = 'bot.removed') {
+    const key = this._healthKey(conversationId);
+    if (!key) return;
+    const now = this._now();
+    const prev = this._convHealth.get(key) || { status: 'active', failCount: 0, totalFailures: 0 };
+    const firstTime = prev.status !== 'missing' && prev.status !== 'disabled';
+    this._convHealth.set(key, {
+      ...prev,
+      cid: key,
+      status: 'missing',
+      failCount: Math.max(prev.failCount || 0, this.convMissingThreshold),
+      totalFailures: (prev.totalFailures || 0) + (firstTime ? 1 : 0),
+      lastError: `机器人被移出会话（事件 ${reason}）`,
+      lastStatus: 0,
+      lastCheckedAt: now,
+      missingSince: prev.missingSince || now,
+      cooldownMs: this.convMissingCooldownMs,
+      nextCheckAt: now + this.convMissingCooldownMs,
+    });
+    this._convCache.delete(key);
+    this.log('info', `会话 ${key} 已标记为不可用（${reason}），${Math.round(this.convMissingCooldownMs / 60000)} 分钟后才会重新探测`);
+  }
+
+  /** 收到安装/重新启用类事件：清掉不可用标记，允许立即重新探测 */
+  markConversationActive(conversationId) {
+    const key = this._healthKey(conversationId);
+    if (!key) return;
+    this._convHealth.delete(key);
+    this._convCache.delete(key);
+  }
+
+  /**
+   * 人工确认失败（控制台「重新检测」拿到 404/403 后调用）：
+   * 单次失败未达阈值，但既然用户明确要求重查且结果仍失败，就直接确认不可用并重新进入冷却。
+   */
+  escalateConversationFailure(conversationId, reason = '重新检测仍不可用') {
+    const key = this._healthKey(conversationId);
+    const prev = this._convHealth.get(key);
+    if (!prev || !(Number(prev.failCount) > 0) || prev.status !== 'active') return prev || null;
+    const now = this._now();
+    const next = {
+      ...prev,
+      cid: key,
+      status: 'missing',
+      failCount: Math.max(prev.failCount, this.convMissingThreshold),
+      totalFailures: Math.max(prev.totalFailures || 0, 1),
+      lastError: prev.lastError ? `${prev.lastError}（${reason}）` : reason,
+      missingSince: now,
+      cooldownMs: this.convMissingCooldownMs,
+      nextCheckAt: now + this.convMissingCooldownMs,
+    };
+    this._convHealth.set(key, next);
+    this._convCache.delete(key);
+    return next;
+  }
+
+  /** 控制台「重新检测」：清掉不可用/失败标记，允许立刻再请求一次上游（累计不可用次数保留） */
+  resetConversationHealth(conversationId) {
+    const key = this._healthKey(conversationId);
+    if (!key) return null;
+    const prev = this._convHealth.get(key);
+    if (prev) {
+      this._convHealth.set(key, {
+        ...prev, cid: key, status: 'active', failCount: 0, lastError: '', lastStatus: 0,
+        lastCheckedAt: 0, missingSince: 0, nextCheckAt: 0, cooldownMs: 0,
+      });
+    }
+    this._convCache.delete(key);
+    return this.getConversationHealth(key);
   }
 
   onEvent(fn) { this._handler = fn; }
@@ -93,6 +331,16 @@ export class KukeDriver {
 
   /** 统一 REST 请求，返回 JSON（204/空返回 null） */
   async api(method, path, { body, query } = {}) {
+    // 已判定不可用且在冷却期内的会话：一律不再请求上游（getMessages / sendMessage / 工具调用等全部受益）
+    const guardCid = this._convIdFromPath(path);
+    if (guardCid && this.isConversationUnavailable(guardCid)) {
+      const err = new Error(`会话 ${guardCid} 当前不可用（机器人不在该会话或已被禁用，冷却中）`);
+      err.status = 404;
+      err.code = 'conv_unavailable';
+      err.convId = guardCid;
+      err.convUnavailable = true;
+      throw err;
+    }
     let url = `${this.apiBase}${path}`;
     if (query && Object.keys(query).length) {
       const qs = new URLSearchParams(
@@ -115,16 +363,63 @@ export class KukeDriver {
     if (!res.ok) {
       let detail = text.slice(0, 200);
       try { const j = JSON.parse(text); detail = j.message || j.error || j.detail || detail; } catch {}
+      const low = String(detail || '').toLowerCase();
+      // 错误分类（对齐 Kuke Bot API 实际返回）：
+      //  - 404 "Bot is not installed in this conversation"：机器人不在该会话（被移出/群解散/卸载）
+      //  - 404 "Conversation not found"：会话不存在
+      //  - 403：机器人被停用/禁言/权限不足
+      let code = 'http';
+      if (res.status === 401) code = 'unauthorized';
+      else if (res.status === 403) code = /disab|停用|封禁|禁言|banned/.test(low) ? 'bot_disabled' : 'forbidden';
+      else if (res.status === 404) {
+        if (/not installed|bot is not in|bot.*not.*conversation/.test(low)) code = 'bot_not_installed';
+        else if (/conversation not found|会话不存在/.test(low)) code = 'conversation_not_found';
+        else code = 'not_found';
+      } else if (res.status === 422) code = 'validation';
+      else if (res.status === 429) code = 'rate_limited';
+      else if (res.status >= 500) code = 'server';
       const hint = res.status === 401 ? '（Bot Key 无效或鉴权格式错误）'
+        : code === 'bot_not_installed' ? '（机器人不在该会话：群可能已解散，或机器人被移出/卸载）'
+        : code === 'conversation_not_found' ? '（会话不存在）'
+        : code === 'bot_disabled' ? '（机器人已被停用/禁用）'
         : res.status === 403 ? '（机器人被停用/禁言/权限不足）'
         : res.status === 404 ? '（会话/消息/用户不存在）'
         : res.status === 422 ? '（参数不合法）' : '';
       // Key 失效不是网络抖动：标记按永久故障处理（WS 重连也熔断，不再无限撞）
       if (res.status === 401) this._noteAuthFailure(`HTTP 401 ${detail}`);
-      throw new Error(`KukeChat API ${method} ${path} -> ${res.status} ${detail}${hint}`);
+      const err = new Error(`KukeChat API ${method} ${path} -> ${res.status} ${detail}${hint}`);
+      err.status = res.status;
+      err.code = code;
+      err.detail = String(detail || '');
+      err.method = method;
+      err.path = path;
+      // 会话级错误统一计数：机器人不在群/群不存在/机器人被禁用
+      const convId = this._convIdFromPath(path);
+      if (convId && ['bot_not_installed', 'conversation_not_found', 'bot_disabled'].includes(code)) {
+        const health = this._markConvFailure(convId, err);
+        err.convId = convId;
+        err.convUnavailable = Boolean(health && (health.status === 'missing' || health.status === 'disabled'));
+      }
+      throw err;
     }
-    if (!text.trim()) return null;
-    try { return JSON.parse(text); } catch { return text; }
+    if (!text.trim()) {
+      const convId = this._convIdFromPath(path);
+      if (convId) this._markConvSuccess(convId);
+      return null;
+    }
+    let parsed;
+    try { parsed = JSON.parse(text); } catch { parsed = text; }
+    const convId = this._convIdFromPath(path);
+    if (convId) {
+      // 会话详情里 bot_enabled=false 说明该群把机器人禁用了：不报错，但记为 disabled
+      const conv = parsed?.conversation || parsed;
+      if (method === 'GET' && conv && typeof conv === 'object' && conv.bot_enabled === false) {
+        this._markConvDisabled(convId, 'bot_enabled=false');
+      } else {
+        this._markConvSuccess(convId, { botEnabled: conv?.bot_enabled });
+      }
+    }
+    return parsed;
   }
 
   /**
@@ -222,8 +517,25 @@ export class KukeDriver {
     const text = await res.text();
     if (!res.ok) {
       let detail = text.slice(0, 200);
-      try { const j = JSON.parse(text); detail = j.detail || j.message || j.error || detail; } catch {}
-      throw new Error(`KukeChat 社区接口 GET ${pathname} -> ${res.status} ${detail}`);
+      try {
+        const j = JSON.parse(text);
+        const d = j.detail ?? j.message ?? j.error ?? detail;
+        if (typeof d === 'string') detail = d;
+        else if (d && typeof d === 'object') {
+          // FastAPI 422: {detail:[{loc,msg,type}]}
+          const arr = Array.isArray(d) ? d : (Array.isArray(d.issues) ? d.issues : null);
+          if (arr) detail = arr.map((x) => `${(x.loc || []).filter((p) => p !== 'query' && p !== 'body').join('.')}: ${x.msg || x.message || ''}`.trim()).join('; ').slice(0, 200);
+          else detail = String(d.message || d.msg || JSON.stringify(d)).slice(0, 200);
+        }
+      } catch { /* 原样文本 */ }
+      const hint = res.status === 401 ? '（用户令牌无效或过期）'
+        : res.status === 403 ? '（没有权限）'
+        : res.status === 404 ? '（不存在）'
+        : res.status === 422 ? '（参数不合法）' : '';
+      const err = new Error(`KukeChat 社区接口 GET ${pathname} -> ${res.status} ${detail}${hint}`);
+      err.status = res.status;
+      err.detail = detail;
+      throw err;
     }
     if (!text.trim()) return null;
     try { return JSON.parse(text); } catch { return text; }
@@ -286,14 +598,29 @@ export class KukeDriver {
     return this.api('POST', '/bot-api/direct/messages', { body });
   }
 
-  /** 机器人所在的会话列表（启动时可用来自省/补打招呼） */
+  /** 机器人所在的会话列表（启动时可用来自省/补打招呼；也是判断「哪些群已不可用」的权威清单） */
   async listConversations() {
     const data = await this.api('GET', '/bot-api/conversations');
-    if (Array.isArray(data)) return data;
-    if (Array.isArray(data?.conversations)) return data.conversations;
-    if (Array.isArray(data?.items)) return data.items;
-    if (Array.isArray(data?.data)) return data.data;
-    return [];
+    const list = Array.isArray(data) ? data
+      : Array.isArray(data?.conversations) ? data.conversations
+        : Array.isArray(data?.items) ? data.items
+          : Array.isArray(data?.data) ? data.data : [];
+    // 列表里出现过的会话都算可用；之前标记 missing/disabled 但仍在列表里的自动恢复（含重新启用）
+    const present = new Set();
+    for (const c of list) {
+      const id = this._healthKey(c?.id ?? c?.conversation_id ?? '');
+      if (!id) continue;
+      present.add(id);
+      const title = String(c?.display_title || c?.title || '').trim();
+      const isDirect = c?.type === 'direct' || c?.is_direct === true;
+      if (title || isDirect) this._convCache.set(id, { isGroup: !isDirect && Boolean(title), title });
+      this._markConvSuccess(id);
+    }
+    // 记录最近一次成功拉取的会话清单时间；不在清单里的旧会话先不直接判死（可能分页/权限差异），
+    // 仍由 GET /conversations/{id} 的 404 计数来决定
+    this._lastConvListAt = this._now();
+    this._lastConvIds = present;
+    return list;
   }
 
   /** 最近消息：GET /bot-api/conversations/{cid}/messages?limit=50 */
@@ -316,16 +643,22 @@ export class KukeDriver {
   /** 群信息：判断群聊 vs 私聊。私聊 conversation_id 是 direct 会话，无群标题。 */
   async getGroupTitle(conversationId) {
     if (this._convCache.has(conversationId)) return this._convCache.get(conversationId).title || '';
+    // 已判定不可用（冷却期内 / 连续失败后的小窗口）：不再请求上游（由 api() 里的计数/退避负责恢复）
+    if (this.isConversationUnavailable(conversationId)) return '';
     let info = null;
     try {
       info = await this.api('GET', `/bot-api/conversations/${encodeURIComponent(conversationId)}`);
     } catch (e) {
-      this.log('warn', `获取会话信息失败 ${conversationId}: ${e.message}`);
+      // 可预期的会话级错误（机器人不在群/群不存在/被禁用）已在 api() 里计数并按需告警，这里不再重复 warn
+      if (!['bot_not_installed', 'conversation_not_found', 'bot_disabled'].includes(e?.code)) {
+        this.log('warn', `获取会话信息失败 ${conversationId}: ${e.message}`);
+      }
+      return '';
     }
     const conv = info?.conversation || info || {};
     const isDirect = conv.is_direct === true || conv.type === 'direct' || conv.kind === 'direct'
       || conv.is_private === true;
-    const title = isDirect ? '' : (conv.title || conv.name || '');
+    const title = isDirect ? '' : (conv.display_title || conv.title || conv.name || '');
     this._convCache.set(conversationId, { isGroup: !isDirect && Boolean(title), title });
     return title;
   }
@@ -335,7 +668,7 @@ export class KukeDriver {
     return this._convCache.get(conversationId)?.isGroup === true;
   }
 
-  /** 在线用户：GET /bot-api/users/online */
+  /** 在线用户：GET /bot-api/users/online（带全平台在线人数 + 资料摘要） */
   async getOnlineUsers() {
     const data = await this.api('GET', '/bot-api/users/online');
     const users = Array.isArray(data?.users) ? data.users : (Array.isArray(data) ? data : []);
@@ -343,7 +676,13 @@ export class KukeDriver {
       id: u.id,
       username: u.username,
       nickname: u.nickname || u.display_name || '',
-      online: u.online,
+      avatar_url: u.avatar_url || '',
+      profile_title: u.profile_title || '',
+      presence_text: u.presence_text || '',
+      account_level: u.account_level ?? null,
+      ccw_student_oid: u.ccw_student_oid || '',
+      is_bot: Boolean(u.is_bot),
+      online: u.online !== undefined ? Boolean(u.online) : true,
     })));
   }
 
@@ -379,11 +718,18 @@ export class KukeDriver {
    * 只取公共信息，不含成员隐私。失败返回 null（调用方自己兜底）。
    */
   async getConversationContext(conversationId) {
+    // 已判定不可用且仍在冷却期：直接返回 null（不请求上游、不刷日志；到期后会自动再试一次）
+    if (this.isConversationUnavailable(conversationId)) return null;
     let raw;
     try {
       raw = await this.api('GET', `/bot-api/conversations/${encodeURIComponent(conversationId)}`);
     } catch (e) {
-      this.log('warn', `获取群信息失败 ${conversationId}: ${e.message}`);
+      // 会话级错误（404 Bot is not installed / Conversation not found / 403 bot_disabled）：
+      // 在 api() 里统一计数，连续 failed < 阈值时给一条 warn，达到阈值后打一条「已停止查询/退避」告警，
+      // 之后整个冷却期不再刷屏（控制台轮询/模型工具调用都不会再打上游）。
+      if (!['bot_not_installed', 'conversation_not_found', 'bot_disabled'].includes(e?.code)) {
+        this.log('warn', `获取群信息失败 ${conversationId}: ${e.message}`);
+      }
       return null;
     }
     const c = raw?.conversation || raw || {};
@@ -414,6 +760,7 @@ export class KukeDriver {
    * 以前只认数组/members/data，导致"成员名单永远是空的"（2016 实测踩过）。
    */
   async getMembers(conversationId) {
+    if (this.isConversationUnavailable(conversationId)) return [];
     const data = await this.api('GET', `/bot-api/conversations/${encodeURIComponent(conversationId)}/members`);
     const items = Array.isArray(data) ? data
       : Array.isArray(data?.items) ? data.items
@@ -769,6 +1116,27 @@ export class KukeDriver {
         return;
       }
       if (type === 'pong' || type === 'bot.pong') return;
+
+      // 会话可用性随推送事件即时更新：
+      //  - 安装/重新启用：清掉不可用标记，允许立即重新探测
+      //  - 移出/卸载：立刻标记不可用并进入冷却（同时仍把事件交给上层做会话清理）
+      if (INSTALL_EVENT_TYPES.has(type)) {
+        const convId = data.conversation_id ?? data.conversation?.id ?? data.chat_id ?? '';
+        if (convId !== '') this.markConversationActive(convId);
+      } else if (REMOVE_EVENT_TYPES.has(type)) {
+        const convId = data.conversation_id ?? data.conversation?.id ?? data.chat_id ?? '';
+        if (convId !== '') this.markConversationRemoved(convId, type);
+      } else if (type === 'conversation.updated' || type === 'group.updated') {
+        const convId = data.conversation_id ?? data.conversation?.id ?? data.id ?? '';
+        if (convId !== '') {
+          this._convCache.delete(String(convId));
+          if (data.bot_enabled === false || data.conversation?.bot_enabled === false) {
+            this._markConvDisabled(String(convId), 'bot_enabled=false');
+          } else if (data.bot_enabled === true || data.conversation?.bot_enabled === true) {
+            this._markConvSuccess(String(convId), { botEnabled: true });
+          }
+        }
+      }
 
       // 日志：消息事件打印发送者与内容摘要
       if (type === 'message.created') {

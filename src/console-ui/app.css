@@ -407,6 +407,10 @@ textarea { resize: vertical; min-height: 70px; line-height: 1.5; }
 .sess-item { display: flex; gap: 11px; padding: 10px 10px; border-radius: 13px; border: 1px solid transparent; cursor: pointer; transition: background .14s, border-color .14s; align-items: center; }
 .sess-item:hover { background: rgba(255, 255, 255, .04); }
 .sess-item.active { background: linear-gradient(90deg, rgba(99, 102, 241, .2), rgba(99, 102, 241, .06)); border-color: rgba(99, 102, 241, .34); }
+.sess-item.unavailable { opacity: .62; }
+.sess-item.unavailable .sess-title { color: var(--muted); }
+.sess-item.unavailable.active { opacity: .9; }
+.sess-item.unavailable .avatar { filter: grayscale(.7); }
 .sess-body { flex: 1; min-width: 0; }
 .sess-line1 { display: flex; align-items: center; gap: 6px; }
 .sess-title { font-weight: 600; font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }

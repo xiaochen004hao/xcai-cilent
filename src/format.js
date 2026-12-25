@@ -78,8 +78,133 @@ export function convertMarkdownTables(text = '') {
   return out.join('\n');
 }
 
+/**
+ * 解析模型的「原生工具调用泄漏」并转成我们的 :[> 工具标记。
+ *
+ * DeepSeek-V4.1-Flash 在长上下文/多工具语境下偶尔不按 :[> 协议输出，而是吐出它训练里的
+ * DSML / XML / JSON 风格原生 function-call：
+ *   <｜DSML｜function_calls><｜DSML｜invoke name="avatar"><｜DSML｜parameter name="name">XiaoChen</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜function_calls>
+ *   <tool_call>{"name":"search","arguments":{"type":"消息","keyword":"头像 @643"}}</tool_call>
+ * 这种文字直接发到群里就是乱码。这里统一识别并转换成 :[>工具名参数 交给正常工具链路。
+ *
+ * @param {string} text
+ * @returns {{ text: string, converted: boolean, calls: string[] }}
+ */
+export function convertNativeToolCalls(text = '') {
+  let s = String(text ?? '');
+  const calls = [];
+
+  const normalizeName = (raw) => {
+    const n = String(raw || '').trim().toLowerCase().replace(/[^a-z0-9_]/g, '');
+    const alias = {
+      search: 'search', websearch: 'search', google: 'search',
+      avatar: 'avatar', getavatar: 'avatar', sendavatar: 'avatar',
+      user: 'user', getuser: 'user', userinfo: 'user', lookupuser: 'user',
+      ccw: 'ccw', ccwprofile: 'ccw',
+      members: 'members', listmembers: 'members', getmembers: 'members',
+      groupinfo: 'groupInfo', getgroupinfo: 'groupInfo',
+      history: 'history', gethistory: 'history', searchhistory: 'history',
+      files: 'files', searchfiles: 'files', listfiles: 'files',
+      stickers: 'stickers', searchstickers: 'stickers',
+      sendimage: 'sendImage', sendsticker: 'sendSticker', react: 'react', recall: 'recall',
+      mute: 'mute', kick: 'kick', review: 'review', thinking: 'thinking',
+      gettime: 'getTime', time: 'getTime', getonlineusers: 'getOnlineUsers', online: 'getOnlineUsers',
+      runpython: 'runPython',
+    };
+    const mapped = alias[n] || String(raw || '').trim();
+    return mapped;
+  };
+  const flattenArgs = (name, args) => {
+    // 当前工具协议是「工具名后面直接跟纯文本参数」，把 JSON 对象扁平化成自然参数文本
+    const entries = Object.entries(args || {}).filter(([, v]) => v !== undefined && v !== null && v !== '');
+    if (!entries.length) return '';
+    if (entries.length === 1) return String(entries[0][1]).replace(/\s+/g, ' ').trim();
+    const label = { type: '类型', keyword: '关键词', query: '关键词', q: '关键词', name: '', nickname: '昵称', user: '用户', user_id: '用户ID', id: 'ID', message: '', content: '内容' };
+    if (name === 'search') {
+      const type = args.type || args.category || '';
+      const kw = args.keyword ?? args.query ?? args.q ?? args.content ?? '';
+      const message = args.message ?? args.sender ?? args.from ?? '';
+      if (!type && !kw && !message) return '';
+      return `${type && !/[:：]/.test(String(kw || '')) ? `${type}:` : ''}${kw || message || ''}`.trim();
+    }
+    if (name === 'avatar' || name === 'user' || name === 'ccw') {
+      return String(args.name ?? args.nickname ?? args.user ?? args.user_id ?? args.id ?? args.query ?? args.keyword ?? args.text ?? '').trim();
+    }
+    return entries.map(([k, v]) => `${label[k] || k}:${String(v)}`).join(' ').replace(/\s+/g, ' ').trim();
+  };
+  const pushCall = (rawName, args) => {
+    const name = normalizeName(rawName);
+    if (!name) return;
+    const arg = String(flattenArgs(name, args) || '').replace(/[\r\n]+/g, ' ').trim();
+    // 工具参数直接粘在工具名后面（与 :[>工具名参数 协议一致）
+    calls.push(arg ? `:[>${name}${arg}` : `:[>${name}`);
+  };
+
+  // 1) DSML / Anthropic 风格 XML：<invoke name="x"><parameter name="k">v</parameter></invoke>（前后可能带 <｜DSML｜function_calls> 包裹）
+  const invokeRe = /<[｜|]?\s*(?:DSML[｜|]?\s*)?invoke\s+name=["']([\w.-]+)["'][^>]*>([\s\S]*?)<\/\s*(?:[｜|]?\s*DSML[｜|]?\s*)?invoke\s*>/gi;
+  s = s.replace(invokeRe, (_m, name, body) => {
+    const args = {};
+    const paramRe = /<[｜|]?\s*(?:DSML[｜|]?\s*)?parameter\s+name=["']([\w.-]+)["'][^>]*>([\s\S]*?)<\/(?:[｜|]?\s*DSML[｜|]?\s*)?parameter>/gi;
+    let pm;
+    while ((pm = paramRe.exec(body))) args[pm[1]] = String(pm[2]).trim();
+    if (!Object.keys(args).length) args.text = String(body || '').trim();
+    pushCall(name, args);
+    return '';
+  });
+  // 2) DSML 内联参数形式：<｜DSML｜invoke name="avatar">XiaoChen</｜DSML｜invoke>
+  const invokeSimpleRe = /<[｜|]?\s*DSML[｜|]?[^>]*invoke\s+name=["']([\w.-]+)["'][^>]*>([^<]+)<\/[^>]*invoke[^>]*>/gi;
+  s = s.replace(invokeSimpleRe, (_m, name, body) => { pushCall(name, { text: String(body).trim() }); return ''; });
+
+  // 3) <tool_call>{json}</tool_call> / <function_call>{json}</function_call>
+  const tcRe = /<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/gi;
+  s = s.replace(tcRe, (_m, body) => {
+    try {
+      const j = JSON.parse(body);
+      const item = Array.isArray(j) ? j[0] : j;
+      const name = item?.name || item?.function?.name || item?.tool || '';
+      let args = item?.arguments ?? item?.parameters ?? item?.function?.arguments ?? item?.args ?? {};
+      if (typeof args === 'string') { try { args = JSON.parse(args); } catch { args = { text: args }; } }
+      pushCall(name, args);
+    } catch { /* 解析不了的按原文保留 */ return _m; }
+    return '';
+  });
+
+  // 4) 清理残留的 DSML 包裹标签（没有成对调用时只剩包装，也必须去掉，不能发到群里）
+  if (/[｜|]\s*DSML\s*[｜|]/i.test(s)) {
+    s = s.replace(/<\s*[｜|]?\s*DSML\s*[｜|]?\s*(?:function_calls|calls|tool_calls)\s*>/gi, '')
+      .replace(/<\s*\/\s*[｜|]?\s*DSML\s*[｜|]?\s*(?:function_calls|calls|tool_calls)\s*>/gi, '');
+    // 裸 DSML 片段：整段丢弃（模型把调用写坏了，不能原样发群）
+    s = s.replace(/<\s*[｜|]?\s*DSML\s*[｜|]?[\s\S]*$/i, '');
+  }
+  // 5) 常见「裸 XML 函数调用」：<function_call>...</function_call>
+  s = s.replace(/<function_call>[\s\S]*?<\/function_call>/gi, '');
+
+  // 6) JSON 风格原生调用：{"name":"avatar","arguments":{...}}（整条回复就是 JSON 对象时）
+  const trimmed = s.trim();
+  if (trimmed.startsWith('{') && trimmed.endsWith('}') && /"(?:name|tool|function)"\s*:/.test(trimmed) && /"(?:arguments|parameters|args)"\s*:/.test(trimmed)) {
+    try {
+      const j = JSON.parse(trimmed);
+      const items = Array.isArray(j?.tool_calls) ? j.tool_calls : [j];
+      for (const it of items) {
+        const name = it?.name || it?.function?.name || it?.tool || '';
+        let args = it?.arguments ?? it?.parameters ?? it?.function?.arguments ?? it?.args ?? {};
+        if (typeof args === 'string') { try { args = JSON.parse(args); } catch { args = { text: args }; } }
+        pushCall(name, args);
+      }
+      if (calls.length) s = '';
+    } catch { /* 不是合法 JSON 就保持原文 */ }
+  }
+  const converted = calls.length > 0 || s !== String(text ?? '');
+  return { text: s.trim(), converted, calls };
+}
+
 export function cleanOutgoingText(text = '') {
   let s = String(text ?? '');
+  // 兜底：任何漏网的 DSML 调用文本都不许发到群里（正常情况下 Session 会先把它转成 :[> 工具调用）
+  if (/[｜|]\s*DSML\s*[｜|]|<tool_call>/i.test(s)) {
+    const r = convertNativeToolCalls(s);
+    s = r.calls.length ? '' : r.text;
+  }
   s = convertMarkdownTables(s);
 
   // 引用角标：【turn0search6】 / [turn0search6] / 【turn0ref3】 / 【citation:1】

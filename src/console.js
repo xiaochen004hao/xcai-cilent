@@ -263,6 +263,9 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
       avatarUrl,
       description: profile.description || '',
       memberCount: profile.memberCount || Number(saved.memberCount) || 0,
+      // 会话可用性（机器人被移出群/群被解散/被禁用时的失败计数、冷却与原因；正常时为 null）
+      link: profile.link || null,
+      conversationUnavailable: Boolean(profile.link?.unavailable),
       conversationId,
       glmId: s?.backend?.conversationId || saved.glmConversationId || saved.qianwenSessionId || saved.yuanbaoConversationId || '',
       dialogCount: liveDialog || (slots[activeKey]?.dialogCount ?? 0),
@@ -900,7 +903,7 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
     }
 
     // ---- 会话操作 ----
-    const m = pathname.match(/^\/api\/sessions\/([^/]+)\/(messages|info|send|inject|pause|reset|unlimit|thinking|settings)$/);
+    const m = pathname.match(/^\/api\/sessions\/([^/]+)\/(messages|info|send|inject|pause|reset|unlimit|thinking|settings|recheck)$/);
     if (m) {
       const cid = decodeURIComponent(m[1]);
       const action = m[2];
@@ -911,18 +914,23 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
         let members = [];
         let title = '';
         let avatarUrl = '';
-        try { context = await bot.driver?.getConversationContext?.(cid) ?? null; } catch { /* 忽略 */ }
-        if (context) {
-          try { bot.groups?.updateFromContext?.(cid, context); } catch { /* 忽略 */ }
-        }
-        try { title = context?.title || (await bot.driver?.getGroupTitle?.(cid)) || ''; } catch { /* 忽略 */ }
-        try {
-          if (!avatarUrl && typeof bot.driver?.getConversation === 'function') {
-            const raw = await bot.driver.getConversation(cid);
-            avatarUrl = raw?.avatar_url || raw?.avatarUrl || raw?.avatar || raw?.icon || '';
+        // 已被判定不可用（机器人被移出群/群已解散/被禁用，冷却中）的会话：不再请求上游，直接返回已有资料 + 原因
+        const unavailableNow = Boolean(bot.driver?.isConversationUnavailable?.(cid) || bot.groups?.isUnavailableNow?.(cid));
+        if (!unavailableNow) {
+          try { context = await bot.driver?.getConversationContext?.(cid) ?? null; } catch { /* 忽略 */ }
+          if (context) {
+            try { bot.groups?.updateFromContext?.(cid, context); } catch { /* 忽略 */ }
           }
-        } catch { /* 忽略 */ }
-        try { members = (await bot.driver?.getMembers?.(cid)) || []; } catch { /* 忽略 */ }
+          try { title = context?.title || (await bot.driver?.getGroupTitle?.(cid)) || ''; } catch { /* 忽略 */ }
+          try {
+            if (!title && !avatarUrl && typeof bot.driver?.getConversation === 'function') {
+              const raw = await bot.driver.getConversation(cid);
+              avatarUrl = raw?.avatar_url || raw?.avatarUrl || raw?.avatar || raw?.icon || '';
+            }
+          } catch { /* 忽略 */ }
+          try { members = (await bot.driver?.getMembers?.(cid)) || []; } catch { /* 忽略 */ }
+        }
+        const health = bot.driver?.getConversationHealth?.(cid) || null;
         if (title || avatarUrl || context) {
           try {
             bot.groups?.updateFromContext?.(cid, {
@@ -961,6 +969,14 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
           };
         });
         const summary = sessionSummary(cid);
+        const link = summary.link || (health && (health.status !== 'active' || health.failCount || health.totalFailures)
+          ? {
+            status: health.status || 'active', unavailable: Boolean(bot.driver?.isConversationUnavailable?.(cid)),
+            failCount: health.failCount || 0, totalFailures: health.totalFailures || 0,
+            lastError: health.lastError || '', lastStatus: health.lastStatus || 0,
+            lastCheckedAt: health.lastCheckedAt || 0, nextCheckAt: health.nextCheckAt || 0, cooldownMs: health.cooldownMs || 0,
+          }
+          : null);
         return sendJson(res, 200, {
           ok: true,
           id: cid,
@@ -975,6 +991,9 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
           runtime: summary.runtime,
           platformSlots: summary.platformSlots,
           fallbackReplies: summary.fallbackReplies,
+          link,
+          linkReason: link?.lastError || (unavailableNow ? health?.lastError || '机器人不在该会话或已被移出/禁用' : ''),
+          conversationUnavailable: Boolean(link?.unavailable || unavailableNow),
         });
       }
 
@@ -1130,6 +1149,24 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
         }
       }
 
+      if (action === 'recheck') {
+        // 重新检测被标记不可用（机器人被移出/群解散/被禁用）的会话：清掉冷却后立刻查一次
+        try {
+          bot.driver?.resetConversationHealth?.(cid);
+          bot._groupCache?.delete?.(cid);
+        } catch { /* 忽略 */ }
+        try { await bot.groups?.refresh?.(cid, { force: true }); } catch { /* 忽略 */ }
+        // 重查仍失败（只记到 1 次失败未达阈值）：人工重查就是要明确结论 → 直接确认不可用
+        try {
+          const h0 = bot.driver?.getConversationHealth?.(cid);
+          if (h0 && h0.status === 'active' && (h0.failCount || 0) > 0) bot.driver?.escalateConversationFailure?.(cid);
+        } catch { /* 忽略 */ }
+        const summary = sessionSummary(cid);
+        const stillBad = Boolean(summary.link && (summary.link.status !== 'active' || (summary.link.failCount || 0) > 0));
+        log('info', `控制台重新检测群 ${cid}：${stillBad ? `仍不可用（${summary.link?.lastError || '无权限/不存在'}）` : '正常'}`);
+        return sendJson(res, 200, { ok: true, session: summary, link: summary.link, conversationUnavailable: stillBad });
+      }
+
       if (action === 'unlimit') {
         const s = bot.getSession(cid);
         s._rateLimitedUntil = 0;
@@ -1167,9 +1204,14 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
     }
   }
 
+  const sockets = new Set();
   server = http.createServer((req, res) => { handle(req, res); });
-  // SSE 是长连接，Node 默认可能等很久才关；断开时直接销毁
-  server.on('connection', (socket) => { socket.setNoDelay?.(true); });
+  // SSE 是长连接，Node 默认可能等很久才关；记录所有连接，close 时统一收尾
+  server.on('connection', (socket) => {
+    socket.setNoDelay?.(true);
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+  });
 
   function listen() {
     return new Promise((resolve, reject) => {
@@ -1192,10 +1234,15 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
       sseStreams.clear();
       if (!server) return resolve();
       try {
+        // 先停收新连接，再把残留的 keep-alive / SSE 连接逐个结束，避免测试/退出时句柄悬空
         server.close(() => resolve());
-        server.closeAllConnections?.();
+        for (const sock of [...sockets]) {
+          try { sock.end(); } catch { /* 忽略 */ }
+          try { sock.destroy(); } catch { /* 忽略 */ }
+        }
+        sockets.clear();
       } catch { resolve(); }
-      setTimeout(resolve, 500).unref?.();
+      setTimeout(resolve, 300).unref?.();
     });
   }
 

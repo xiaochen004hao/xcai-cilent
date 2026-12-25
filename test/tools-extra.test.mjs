@@ -261,7 +261,7 @@ test('getOnlineUsers：精简为人数+名单', async () => {
   assert.equal(list[0].email, undefined, '不该带敏感/冗余字段');
 });
 
-test('群友进群：group.member.joined 包装成 <系统事件> 交给模型', async () => {
+test('群友进群：group.member.joined 查出昵称/用户名/等级/头衔/CCW/简介，包装成 <系统事件> 交给模型', async () => {
   const { fetchImpl, streams } = createFakeGLMFetch();
   const { rm } = await import('node:fs/promises');
   const stateFile = 'test/.state/bot-join.json';
@@ -276,13 +276,25 @@ test('群友进群：group.member.joined 包装成 <系统事件> 交给模型',
   await bot.attachDriver(driver);
 
   await bot.handleEvent('message.created', { id: '1', conversation_id: 'gJ', sender_display_name: '小明', content: '大家好' });
-  bot.driver.getUser = async (id) => ({ user: { id, nickname: '新朋友' } });
+  bot.driver.getUser = async (id) => ({ user: {
+    id, username: 'new_friend', nickname: '新朋友', account_level: 5, profile_title: '萌新', bio: '喜欢玩我的世界',
+    ccw_student_oid: 'oid777', ccw_name: '新朋友CCW', ccw_follower_count: 12, ccw_creation_count: 3,
+  } });
   await bot.handleEvent('group.member.joined', { conversation_id: 'gJ', user_id: 777 });
 
   const last = streams.at(-1);
   const text = last?.messages?.[0]?.content?.[0]?.text || '';
   assert.match(text, /系统事件/);
   assert.match(text, /新朋友/, '要查出进群者的昵称');
+  assert.match(text, /用户ID：777/);
+  assert.match(text, /@new_friend/, '用户名');
+  assert.match(text, /Lv\.5/, '账号等级');
+  assert.match(text, /萌新/, '头衔');
+  assert.match(text, /喜欢玩我的世界/, '简介');
+  assert.match(text, /CCW号.*oid777|oid777.*CCW/, 'CCW 号');
+  assert.match(text, /粉丝 12/);
+  assert.doesNotMatch(text, /<当前消息>\n*新成员进群/, '进群是系统事件，不能当真人消息');
+  assert.doesNotMatch(text, /(#777)：/, '系统事件不是群友发言，不能被拼成 昵称(#id)：内容');
   await rm(stateFile, { force: true });
 });
 
@@ -383,26 +395,29 @@ test('mute/kick/review：管理员工具转发与格式校验', async () => {
   assert.match(r2, /没有待审批/);
 });
 
-test('files / teamup / square / ccw：群文件与社区信息工具', async () => {
+test('search：统一搜索入口（组队 / 动态 / CCW 名片 / 群文件）', async () => {
   const calls = [];
   const runner = createToolRunner({
     listGroupFiles: async (cid, opts) => { calls.push(['files', cid, opts]); return [{ id: 1, name: '设定.png', size: 99 }]; },
-    communityApi: async (method, p, opts) => { calls.push([method, p, opts]); if (p === '/posts/feed') return [{ id: 9, content: '今天做了个小游戏', like_count: 3 }]; if (p.startsWith('/users/')) return { id: 643, ccw_student_oid: 'abc', ccw_name: '小陈' }; return [{ id: 5, nickname: '美术', description: '找程序搭子' }]; },
+    communityApi: async (method, p, opts) => { calls.push([method, p, opts]); if (p === '/posts/feed') return [{ id: 9, content: '今天做了个小游戏', like_count: 3 }]; if (p === '/teamup/profiles') return [{ id: 5, user_id: 103, headline: '找程序搭子', author: { nickname: '美术' }, skills: ['art'], looking_for: ['program'] }]; if (p.startsWith('/users/')) return { id: 643, ccw_student_oid: 'abc', ccw_name: '小陈' }; if (p.startsWith('/ccw/users/')) return { ccw_oid: 'abc', has_account: true, user: { id: 643, nickname: '小陈', ccw_student_oid: 'abc', ccw_name: '小陈', ccw_follower_count: 311 } }; return []; },
+    getUser: async (id) => ({ user: { id, nickname: '小陈', username: 'xc', online: true, avatar_url: 'https://cdn/a.png', ccw_student_oid: 'abc', ccw_name: '小陈', ccw_follower_count: 311 } }),
     getGroupInfo: async () => ({ announcement: '群规' }),
   });
   const ctx = { conversationId: '1474' };
   const files = JSON.parse(await runner.run(':[>files设定', ctx));
   assert.equal(files[0].名称, '设定.png');
   assert.equal(calls[0][2].q, '设定');
-  const team = JSON.parse(await runner.run(':[>teamup美术', ctx));
-  assert.equal(team[0].nickname, '美术');
-  assert.equal(calls[1][1], '/teamup/profiles');
-  assert.equal(calls[1][2].query.search, '美术');
-  const square = JSON.parse(await runner.run(':[>square', ctx));
-  assert.equal(square[0].内容, '今天做了个小游戏');
-  assert.equal(calls[2][2].query.scope, 'square');
+  const team = JSON.parse((await runner.run(':[>search组队美术', ctx)).replace(/^【[^】]*】\n/, ''));
+  assert.equal(team.结果[0].标题, '找程序搭子');
+  assert.equal(team.结果[0].作者, '美术');
+  assert.ok(calls.some((c) => c[1] === '/teamup/profiles' && c[2].query.search === '美术'));
+  const feed = JSON.parse((await runner.run(':[>search动态小游戏', ctx)).replace(/^【[^】]*】\n/, ''));
+  assert.match(feed[0].内容, /小游戏/);
+  assert.ok(calls.some((c) => c[1] === '/posts/feed' && c[2].query.scope === 'square'));
   const ccw = JSON.parse(await runner.run(':[>ccw643', ctx));
   assert.equal(ccw.ccw_name, '小陈');
+  assert.equal(ccw.CCW号, 'abc');
+  assert.match(ccw.CCW主页, /ccw\.site\/student\/abc/);
 });
 
 test('react：英文表情名映射成 emoji（服务端只收 emoji）', async () => {
@@ -443,14 +458,14 @@ test('stickers：搜群表情包 + 收藏，按关键词过滤', async () => {
   assert.match(out2, /XCAI_KUKE_USER_TOKEN/);
 });
 
-test('ccwsearch：搜学生/表情包/帖子（CCW 开放接口）', async () => {
+test('search：搜 CCW 学生/帖子/表情包（CCW 开放接口）', async () => {
   const runner = createToolRunner();
   const calls = [];
   const fakeFetch = async (url, init) => {
     calls.push({ url: String(url), body: JSON.parse(init.body) });
     const json = (body) => new Response(JSON.stringify({ code: 200, msg: 'ok', body }), { status: 200, headers: { 'Content-Type': 'application/json' } });
     if (String(url).includes('es_student/search')) {
-      return json({ data: [{ name: '小明', studentNumber: '10086', followerCount: 311, creationCount: 116, bio: '隔岸观火' }] });
+      return json({ data: [{ name: '小明', oid: '5d6cc593c71e870ad824c22f', studentNumber: '10086', followerCount: 311, creationCount: 116, bio: '隔岸观火' }] });
     }
     if (String(url).includes('emoji/all')) {
       return json([
@@ -459,22 +474,27 @@ test('ccwsearch：搜学生/表情包/帖子（CCW 开放接口）', async () =>
       ]);
     }
     if (String(url).includes('post/search')) {
-      return json({ data: [{ title: 'GameJam 报名帖', author: { name: '酷可mc' } }] });
+      return json({ data: [{ oid: 'p1', title: 'GameJam 报名帖', author: { name: '酷可mc', oid: 'a1' }, likeCount: 9, commentCount: 2, tags: ['gamejam'] }] });
     }
     return json({});
   };
   const ctx = { _fetch: fakeFetch };
-  // 同时搜学生+表情
-  const both = await runner.run(':[>ccwsearch举', ctx);
-  assert.match(both, /【CCW 学生/);
-  assert.match(both, /【CCW 表情包 1\/2】/);
-  assert.ok(both.includes('举双手：https://ccw.example/1.png'), '表情搜索结果要带图片直链');
+  // 综合搜：站内用户不可用（无 communityApi）也要给出 CCW 学生/帖子
+  const both = await runner.run(':[>search举', ctx);
+  assert.match(both, /【站内用户】/);
+  assert.match(both, /【CCW 学生】/);
+  assert.match(both, /小明/);
+  assert.match(both, /GameJam 报名帖/);
+  // 表情包：带图片直链
+  const emo = await runner.run(':[>search表情举双手', ctx);
+  assert.match(emo, /举双手：https:\/\/ccw\.example\/1\.png/);
   // 指定类型
-  const post = await runner.run(':[>ccwsearch帖子:gamejam', ctx);
-  assert.match(post, /【CCW 帖子 1】/);
+  const post = await runner.run(':[>search帖子:gamejam', ctx);
+  assert.match(post, /【CCW 帖子】/);
   assert.match(post, /GameJam 报名帖/);
+  assert.match(post, /a1/);
   // 空关键词
-  assert.match(await runner.run(':[>ccwsearch', ctx), /格式/);
-  // 学生搜索请求体带 keyword
+  assert.match(await runner.run(':[>search学生', ctx), /格式/);
+  // 请求体带 keyword
   assert.ok(calls.some((c) => c.url.includes('es_student/search') && c.body.keyword));
 });

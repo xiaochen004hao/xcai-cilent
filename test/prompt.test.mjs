@@ -15,7 +15,18 @@ test('系统提示词：占位符已替换，机械协议齐全', () => {
 test('系统提示词：精简版不再是巨型提示词', () => {
   const prompt = loadSystemPrompt(loadConfig({ name: 'XCAI' }));
   // 2026-12-18 工具扩容（ccw/stickers/ccwsearch/square/teamup 等入清单）→ 上限 8000 → 9000
-  assert.ok(prompt.length < 9000, `提示词过长: ${prompt.length} 字符`);
+  // 2026-12-26 新增 avatar/search 统一入口与工具选型表、显式禁止原生 function-call 格式 → 上限 9600
+  assert.ok(prompt.length < 9600, `提示词过长: ${prompt.length} 字符`);
+});
+
+test('系统提示词：工具选型表 + 显式禁止原生 function-call 文本（DSML/tool_call/JSON）', () => {
+  const prompt = loadSystemPrompt(loadConfig({ name: 'XCAI' }));
+  assert.match(prompt, /#消息ID 昵称\(#用户ID\)/);
+  assert.match(prompt, /\[>avatar昵称或用户ID/);
+  assert.match(prompt, /\[>search类型:关键词/);
+  assert.match(prompt, /DSML/);
+  assert.match(prompt, /tool_call/);
+  assert.match(prompt, /统一搜索入口/);
 });
 
 test('系统提示词：改名后替换名字', () => {
@@ -29,7 +40,9 @@ test('系统提示词：不再硬编码 GLM 网页版"自带联网"能力，能�
   assert.doesNotMatch(prompt, /是你自带的联网能力/, '不能写死联网能力（AMD 主模型没有联网）');
   assert.doesNotMatch(prompt, /联网检索由平台自动完成/, '不能写死平台联网');
   assert.match(prompt, /自带联网/, '只保留条件说明：以每轮状态/规则提醒为准');
-  assert.match(prompt, /没有联网能力/, '明确没有联网时该怎么说');
+  assert.match(prompt, /没有联网/, '明确没有联网时该怎么说');
+  assert.match(prompt, /avatar/, '工具清单/规则包含发头像工具');
+  assert.match(prompt, /search类型:关键词/, '工具清单/规则包含统一搜索入口');
   assert.match(prompt, /当前是纯文本模型看不了图/, '视觉能力按模型下发');
 });
 

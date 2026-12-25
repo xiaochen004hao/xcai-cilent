@@ -17,6 +17,7 @@ const STATE_META = {
   fallback: { label: '降级中', cls: 'fallback' },
   error: { label: '异常', cls: 'error' },
   paused: { label: '已暂停', cls: 'paused' },
+  unavailable: { label: '不可用', cls: 'error' },
   offline: { label: '未加载', cls: 'offline' },
 };
 const THINKING_LABEL = { fast: 'Fast', deep: 'Deep', max: 'Max' };
@@ -431,10 +432,11 @@ async function refreshStatus() {
     else if (S.view === 'chats') {
       renderChatList();
       renderChatHeader();
-      if (S.selectedSession) {
+      renderChatStrip();
+      if (S.selectedSession && !isSessionUnavailable(currentSessionSummary())) {
         loadMessages(S.selectedSession, true);
-        if (S.drawerOpen) loadSessionInfo(S.selectedSession, { silent: true });
       }
+      if (S.selectedSession && S.drawerOpen) loadSessionInfo(S.selectedSession, { silent: true });
     }
     tickCountdowns();
     updateLiveIndicator();
@@ -938,15 +940,42 @@ function filterSessions() {
     if (S.sessionFilter === 'active' && !['thinking', 'queued', 'fallback', 'rate-limited'].includes(s.state)) return false;
     if (S.sessionFilter === 'fallback' && !(s.fallbackReplyCount || (s.fallbackReplies || []).length || s.runtime?.fallbackCount)) return false;
     if (S.sessionFilter === 'disabled' && s.enabled !== false) return false;
+    if (S.sessionFilter === 'unavailable' && !isSessionUnavailable(s)) return false;
     if (!q) return true;
     const hay = `${s.id} ${s.title || ''} ${s.model || ''} ${s.providerLabel || ''} ${s.provider || ''}`.toLowerCase();
     return hay.includes(q);
   });
 }
 
+/** 会话是否被标记不可用（机器人被移出群/群被解散/被禁用，Kuke 返回 404/403 后进入冷却） */
+function isSessionUnavailable(s) {
+  const l = s?.link;
+  return Boolean(l && (l.status !== 'active' || (Number(l.failCount) || 0) > 0)) || s?.state === 'unavailable';
+}
+
 function sessionState(s) {
   // 未加载（还没新消息/刚切了模型）且未暂停的群仍是正常空闲状态，等新消息到来会自动建会话
+  if (isSessionUnavailable(s)) return 'unavailable';
   return s.state || 'idle';
+}
+
+/** 不可用原因的简短说明（给列表/头部/抽屉用） */
+function linkReasonShort(s) {
+  const l = s?.link;
+  if (!l) return '';
+  const raw = String(l.lastError || '').replace(/^KukeChat API \S+ \S+ -> \d+\s*/, '');
+  if (/not installed/i.test(raw)) return '机器人不在该会话（群已解散或被移出）';
+  if (/Conversation not found/i.test(raw)) return '会话不存在';
+  if (l.status === 'disabled' || /bot_enabled|禁用/.test(raw)) return '机器人已被群内禁用';
+  return raw.slice(0, 60) || '会话不可用';
+}
+
+function unavailableCountdownText(l) {
+  const left = Math.max(0, (Number(l?.nextCheckAt) || 0) - Date.now());
+  if (!left) return '即将自动重试';
+  const s = Math.ceil(left / 1000);
+  if (s < 60) return `${s} 秒后自动重试`;
+  return `${Math.ceil(s / 60)} 分钟后自动重试`;
 }
 
 function renderChats() {
@@ -986,10 +1015,13 @@ function renderSessionFilters() {
     active: list.filter((s) => ['thinking', 'queued', 'fallback', 'rate-limited'].includes(s.state)).length,
     paused: list.filter((s) => s.paused || s.state === 'paused').length,
     fallback: list.filter((s) => (s.fallbackReplies || []).length || s.runtime?.fallbackCount).length,
+    unavailable: list.filter(isSessionUnavailable).length,
     disabled: list.filter((s) => s.enabled === false).length,
   };
   const defs = [
-    ['all', '全部'], ['active', '活跃'], ['paused', '暂停'], ['fallback', '有降级'], ['disabled', '已禁用'],
+    ['all', '全部'], ['active', '活跃'], ['paused', '暂停'], ['fallback', '有降级'],
+    ...(count.unavailable ? [['unavailable', '不可用']] : []),
+    ['disabled', '已禁用'],
   ];
   box.innerHTML = defs.map(([k, label]) => `<button class="chip ${S.sessionFilter === k ? 'active' : ''}" data-filter="${k}">${label}<em>${count[k]}</em></button>`).join('');
   $$('[data-filter]', box).forEach((b) => {
@@ -1016,9 +1048,12 @@ function renderChatList() {
     const modelTxt = s.provider === 'amd' ? s.model : (s.provider === 'chatglm' ? `${s.model || 'glm-5.4'}` : s.providerLabel || '');
     const fbCount = s.fallbackReplies?.length || 0;
     const lastPending = s.pendingItems?.[s.pendingItems.length - 1];
-    const previewText = lastPending ? `${lastPending.sender}：${lastPending.content}` : (s.messageCount ? `累计 ${s.messageCount} 条消息` : '暂无消息');
-    const timeTxt = s.runtime?.lastSuccessAt ? relTime(s.runtime.lastSuccessAt) : '';
-    return `<div class="sess-item ${active ? 'active' : ''}" data-sid="${esc(s.id)}" role="button" tabindex="0">
+    const unavailable = isSessionUnavailable(s);
+    const previewText = unavailable
+      ? `${linkReasonShort(s)} · 累计 ${fmtInt(s.link?.totalFailures || 1)} 次`
+      : (lastPending ? `${lastPending.sender}：${lastPending.content}` : (s.messageCount ? `累计 ${s.messageCount} 条消息` : '暂无消息'));
+    const timeTxt = unavailable ? '已停止' : (s.runtime?.lastSuccessAt ? relTime(s.runtime.lastSuccessAt) : '');
+    return `<div class="sess-item ${active ? 'active' : ''} ${unavailable ? 'unavailable' : ''}" data-sid="${esc(s.id)}" role="button" tabindex="0">
       ${avatarHtml({ name: sessionTitle(s), url: s.avatarUrl, size: 'lg', seed: s.id })}
       <div class="sess-body">
         <div class="sess-line1">
@@ -1028,8 +1063,9 @@ function renderChatList() {
         <div class="sess-line2">
           <span class="tag ${s.provider === 'amd' ? 'accent' : ''} outline" style="padding:0 5px;font-size:10px">${esc(modelTxt || s.providerLabel || '')}</span>
           <span class="dot-sep"></span>
-          <span class="status-badge ${meta.cls}" style="padding:0 6px;font-size:10px;border:0;background:transparent"><i></i>${esc(meta.label)}${s.pending ? ` ${s.pending}` : ''}</span>
-          ${fbCount ? `<span class="tag violet" style="padding:0 5px;font-size:10px">降级 ${fbCount}</span>` : ''}
+          <span class="status-badge ${meta.cls}" style="padding:0 6px;font-size:10px;border:0;background:transparent"><i></i>${esc(meta.label)}${!unavailable && s.pending ? ` ${s.pending}` : ''}</span>
+          ${unavailable && (s.link?.totalFailures || 0) > 1 ? `<span class="tag red" style="padding:0 5px;font-size:10px">${fmtInt(s.link.totalFailures)} 次</span>` : ''}
+          ${fbCount && !unavailable ? `<span class="tag violet" style="padding:0 5px;font-size:10px">降级 ${fbCount}</span>` : ''}
           ${s.enabled === false ? '<span class="tag red" style="padding:0 5px;font-size:10px">禁用</span>' : ''}
         </div>
         <div class="sess-preview">${esc(previewText)}</div>
@@ -1153,6 +1189,20 @@ function renderChatStrip() {
   const rt = s?.runtime || S.sessionInfo?.runtime || {};
   const lim = S.status?.limiter || null;
   const parts = [];
+  if (s && isSessionUnavailable(s)) {
+    const l = s.link || {};
+    parts.push(`<span class="tag red">${esc(linkReasonShort(s))}</span>`);
+    parts.push(`<span class="tag${l.unavailable ? ' amber' : ''}" data-countdown="${l.unavailable ? l.nextCheckAt : 0}" data-countdown-render="<span style='display:inline-flex;gap:4px;align-items:center'><i style='width:6px;height:6px;border-radius:50%;background:currentColor;display:inline-block'></i>约 {s}s 后自动重试</span>" ${l.unavailable ? '' : 'data-countdown-expired="1" data-countdown-done="即将自动重试"'}>${esc(unavailableCountdownText(l))}</span>`);
+    parts.push(`<span class="tag">累计不可用 ${fmtInt(l.totalFailures || 1)} 次</span>`);
+    parts.push(`<span class="tag">连续失败 ${fmtInt(l.failCount || 0)} 次</span>`);
+    if (s.messageCount) parts.push(`<span class="tag">历史消息 ${fmtInt(s.messageCount)} 条</span>`);
+    box.innerHTML = `${parts.join('')}<span class="sp"></span>
+      <button class="btn xs" id="btn-recheck" title="清掉冷却并立刻重新检测该会话（机器人重新进群/重新启用后可用）">${iconSvg('refresh', 13)} 重新检测</button>
+      <button class="btn xs ghost" id="btn-reset-memory" title="清空本群会话记忆（保留设置与待处理消息）">${iconSvg('reset', 13)} 清空记忆</button>`;
+    $('#btn-recheck').onclick = () => recheckSession(s);
+    $('#btn-reset-memory').onclick = () => resetMemory(s);
+    return;
+  }
   if (rt.lastLatencyMs) parts.push(`<span class="tag">最近响应 ${fmtMs(rt.lastLatencyMs)}</span>`);
   if (rt.lastSuccessAt) parts.push(`<span class="tag green">成功 ${esc(relTime(rt.lastSuccessAt))}</span>`);
   if (rt.fallbackCount) parts.push(`<span class="tag violet">降级 ${fmtInt(rt.fallbackCount)} 次</span>`);
@@ -1255,6 +1305,10 @@ function renderComposer() {
   if (!box || !S.selectedSession) return;
   const mode = S.composerMode;
   const s = currentSessionSummary();
+  if (s && isSessionUnavailable(s)) {
+    box.innerHTML = `<div class="composer-hint" style="padding:6px 2px;color:var(--amber)">该会话已不可用（${esc(linkReasonShort(s))}），消息发送与模拟已被禁用；点上方「重新检测」或等待自动重试。</div>`;
+    return;
+  }
   const disabled = s?.enabled === false;
   box.innerHTML = `
     <div class="composer-tabs">
@@ -1401,6 +1455,7 @@ function renderDrawer() {
   const members = info.members || [];
   const profile = info;
   const title = profile.title || sessionTitle(s);
+  const link = info.link || s.link || null;
   box.innerHTML = `<div class="drawer-head"><h3>群详情</h3><button class="btn ghost icon sm" id="drawer-close">✕</button></div>
     <div class="drawer-body">
       <div class="profile-box">
@@ -1413,6 +1468,22 @@ function renderDrawer() {
           ${s.paused ? '<span class="tag amber">人工接管中</span>' : ''}
         </div>
       </div>
+
+      ${link && (link.status !== 'active' || link.failCount || link.totalFailures) ? `
+      <div class="d-section">
+        <h5>${iconSvg('shield', 12)} 会话可用性</h5>
+        <div class="d-kv">
+          <div class="row"><span>当前状态</span><strong style="color:${link.unavailable ? 'var(--red)' : 'var(--amber)'}">${link.status === 'disabled' ? '机器人被禁用' : link.status === 'missing' ? '机器人不在该会话' : link.unavailable ? '不可用（冷却中）' : '检测中'}</strong></div>
+          <div class="row"><span>原因</span><strong title="${esc(link.lastError || '')}">${esc(linkReasonShort(s))}</strong></div>
+          <div class="row"><span>连续失败 / 累计</span><strong>${fmtInt(link.failCount || 0)} 次 / ${fmtInt(link.totalFailures || 1)} 次</strong></div>
+          <div class="row"><span>最近检测</span><strong>${link.lastCheckedAt ? esc(relTime(link.lastCheckedAt)) : '—'}${link.lastStatus ? ` · HTTP ${link.lastStatus}` : ''}</strong></div>
+          <div class="row"><span>下次自动重试</span><strong>${link.unavailable ? esc(unavailableCountdownText(link)) : '即将自动重试'}</strong></div>
+        </div>
+        <div class="m-error" style="background:rgba(251,191,36,.08);border-color:rgba(251,191,36,.24);color:#fde68a;margin-top:8px">
+          该会话已停止主动请求（控制台轮询 / 模型工具都不会再打上游，不再刷告警）。群可能已解散、被移出机器人，或在群设置里关闭了机器人；机器人重新进群/重新启用后会自动恢复。也可以点下面按钮立刻重查一次。
+        </div>
+        <button class="btn sm subtle" id="drawer-recheck" style="margin-top:8px">${iconSvg('refresh', 13)} 重新检测</button>
+      </div>` : ''}
 
       <div class="d-section">
         <h5>${iconSvg('cpu', 12)} 当前模型</h5>
@@ -1460,6 +1531,8 @@ function renderDrawer() {
       </div>
     </div>`;
   $('#drawer-close').onclick = () => { S.drawerOpen = false; renderChatHeader(); renderDrawer(); };
+  const recheckBtn = $('#drawer-recheck');
+  if (recheckBtn) recheckBtn.onclick = () => recheckSession(s);
 }
 
 // ---- 群操作 ----
@@ -1526,6 +1599,31 @@ async function resetMemory(s) {
     loadSessionInfo(S.selectedSession, { silent: true });
     refreshStatus();
   } catch (e) { toast(e.message, 'err'); }
+}
+
+async function recheckSession(s) {
+  const id = s?.id || S.selectedSession;
+  if (!id) return;
+  try {
+    const res = await api(`/api/sessions/${encodeURIComponent(id)}/recheck`, { method: 'POST', body: {} });
+    if (res.session && S.status) {
+      const idx = (S.status.sessions || []).findIndex((x) => x.id === id);
+      if (idx >= 0) S.status.sessions[idx] = res.session;
+      if (S.sessionInfo?.id === id) S.sessionInfo.session = res.session;
+    }
+    if (res.conversationUnavailable) {
+      toast(`仍不可用：${linkReasonShort(res.session || s)}`, 'warn', '重新检测');
+    } else {
+      toast('会话已恢复可访问', 'ok', '重新检测');
+    }
+    renderChatList();
+    renderChatHeader();
+    renderChatStrip();
+    if (S.drawerOpen) loadSessionInfo(id, { silent: true });
+    loadMessages(id, true);
+  } catch (e) {
+    toast(e.message, 'err');
+  }
 }
 
 async function unlimitSession(s) {
