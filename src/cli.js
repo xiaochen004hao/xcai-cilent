@@ -32,10 +32,14 @@ async function main() {
   const providerWanted = normalizeMainProvider(config.mainProvider);
   const qianwenReady = Boolean(config.qianwenCookie && config.qianwenUserId && config.qianwenDeviceId);
   const yuanbaoReady = Boolean(config.yuanbaoCookie && Object.keys(config.yuanbaoHeaders || {}).length);
+  const zaiReady = Boolean(String(config.zaiApiKey || '').trim());
+  const hy4Ready = Boolean(String(config.hy4ApiKey || '').trim());
   const mainIsQianwen = providerWanted === 'qianwen-web' && qianwenReady;
   const mainIsYuanbao = providerWanted === 'yuanbao-web' && yuanbaoReady;
-  if (!mainIsQianwen && !mainIsYuanbao && !config.chatglmRefreshToken && !config.chatglmCookieString) {
-    logger.error('缺少 GLM 登录凭证：请设置 CHATGLM_REFRESH_TOKEN（或 CHATGLM_COOKIE_STRING），或改用 XCAI_MAIN_PROVIDER=qianwen-web / yuanbao-web（先运行对应 npm run :login 导出凭证）');
+  const mainIsZai = providerWanted === 'zai' && zaiReady;
+  const mainIsHy4 = providerWanted === 'hy4' && hy4Ready;
+  if (!mainIsQianwen && !mainIsYuanbao && !mainIsZai && !mainIsHy4 && !config.chatglmRefreshToken && !config.chatglmCookieString) {
+    logger.error('缺少 GLM 登录凭证：请设置 CHATGLM_REFRESH_TOKEN（或 CHATGLM_COOKIE_STRING），或改用 XCAI_MAIN_PROVIDER=qianwen-web / yuanbao-web / zai / hy4（Z.AI 需 ZAI_API_KEY，Hy4 需 HY4_API_KEY）');
     process.exit(1);
   }
   if (providerWanted === 'qianwen-web' && !qianwenReady) {
@@ -43,6 +47,12 @@ async function main() {
   }
   if (providerWanted === 'yuanbao-web' && !yuanbaoReady) {
     logger.warn('XCAI_MAIN_PROVIDER=yuanbao-web 但未配置元宝凭证（运行 npm run yuanbao:login 导出 .state/yuanbao-session.json），本次回退为 chatglm 主模型');
+  }
+  if (providerWanted === 'zai' && !zaiReady) {
+    logger.warn('XCAI_MAIN_PROVIDER=zai 但未配置 Z.AI API Key（ZAI_API_KEY），本次回退为 chatglm 主模型');
+  }
+  if (providerWanted === 'hy4' && !hy4Ready) {
+    logger.warn('XCAI_MAIN_PROVIDER=hy4 但未配置 AMD Hy4 API Key（HY4_API_KEY），本次回退为 chatglm 主模型');
   }
   if (!demo && !config.botKey) {
     logger.error('缺少机器人 Key：请设置 XCAI_BOT_KEY（或 KUKE_BOT_KEY）。本地测试可用 --demo');
@@ -58,6 +68,12 @@ async function main() {
   } else if (mainIsYuanbao) {
     logger.info(`AI 服务   : 腾讯元宝 (yuanbao.tencent.com) DeepSeek 思考模式 / 思考 ${config.thinking}`);
     logger.info(`元宝凭证  : Cookie ${config.yuanbaoCookie.length} 字符 · 签名头 ${Object.keys(config.yuanbaoHeaders || {}).length} 项 · 模型 ${config.yuanbaoChatModelId}`);
+  } else if (mainIsZai) {
+    logger.info(`AI 服务   : Z.AI 开放平台 (${config.zaiBase}) ${config.zaiModel || 'glm-4.7-flash'} / 思考 ${config.thinking}`);
+    logger.info(`Z.AI 凭证 : ${maskSecret(config.zaiApiKey)}`);
+  } else if (mainIsHy4) {
+    logger.info(`AI 服务   : AMD GPU Cloud (${config.hy4Base}) ${config.hy4Model || 'Hy4-flash'} / 思考 ${config.thinking}`);
+    logger.info(`Hy4 凭证  : ${maskSecret(config.hy4ApiKey)}`);
   } else {
     logger.info(`AI 服务   : chatglm.cn  ${config.model} / 思考 ${config.thinking}`);
     logger.info(`GLM 凭证  : ${maskSecret(config.chatglmRefreshToken || config.chatglmCookieString)}`);
@@ -72,12 +88,18 @@ async function main() {
   const fbWanted = String(config.fallbackProvider || '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
   const fbOrder = (fbWanted.length ? fbWanted : [
     config.fallbackKey && config.fallbackBase && 'openai',
+    zaiReady && !mainIsZai && 'zai',
+    hy4Ready && !mainIsHy4 && 'hy4',
     qianwenReady && !mainIsQianwen && 'qianwen-web',
     yuanbaoReady && !mainIsYuanbao && 'yuanbao-web',
   ].filter(Boolean))
     .filter((x) => !(mainIsQianwen && (x === 'qianwen-web' || x === 'qianwen')))
+    .filter((x) => !(mainIsZai && (x === 'zai' || x === 'z.ai' || x === 'z-ai')))
+    .filter((x) => !(mainIsHy4 && (x === 'hy4' || x === 'hy4-flash' || x === 'amd')))
     .filter((x) => !(mainIsYuanbao && (x === 'yuanbao-web' || x === 'yuanbao')));
   if (fbOrder.includes('openai') && config.fallbackKey && config.fallbackBase) fbParts.push(`OpenAI 兼容(${config.fallbackModels.join('→')})`);
+  if (fbOrder.some((x) => x === 'zai' || x === 'z.ai' || x === 'z-ai') && zaiReady) fbParts.push(`Z.AI(${config.zaiModel || 'glm-4.7-flash'})`);
+  if (fbOrder.some((x) => x === 'hy4' || x === 'hy4-flash' || x === 'amd') && hy4Ready) fbParts.push(`Hy4(${config.hy4Model || 'Hy4-flash'})`);
   if (fbOrder.some((x) => x === 'qianwen-web' || x === 'qianwen') && qianwenReady) fbParts.push(`千问国内版(${qianwenModelLabel(config.qianwenModel)})`);
   if (fbOrder.some((x) => x === 'yuanbao-web' || x === 'yuanbao') && yuanbaoReady) fbParts.push('元宝(DeepSeek思考)');
   logger.info(`限流降级  : ${fbParts.length ? `${fbParts.join(' → ')}（主模型 429/异常时自动顶上）` : '未配置（XCAI_FALLBACK_BASE/KEY 或千问国内版凭证，限流时走冷却等待）'}`);

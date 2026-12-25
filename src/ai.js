@@ -1,14 +1,17 @@
 import { ChatGLMClient } from './chatglm/index.js';
 import { QianwenWebClient, qianwenModelLabel, expandQianwenMedia } from './qianwen-web.js';
 import { YuanbaoWebClient } from './yuanbao-web.js';
+import { OpenAICompatClient } from './openai-compat.js';
 import { randomUUID } from 'node:crypto';
 import { humanizeMessageContent } from './format.js';
 
-/** 归一化主模型提供方：'chatglm'（GLM 网页协议）| 'qianwen-web'（千问国内版）| 'yuanbao-web'（元宝 DeepSeek 思考） */
+/** 归一化主模型提供方：'chatglm'（GLM 网页协议）| 'qianwen-web'（千问国内版）| 'yuanbao-web'（元宝 DeepSeek 思考）| 'zai'（Z.AI 开放平台 API）| 'hy4'（AMD GPU Cloud Hy4-flash） */
 export function normalizeMainProvider(input) {
   const s = String(input ?? '').trim().toLowerCase();
   if (['qianwen-web', 'qianwen', 'qianwen_web', 'qianwen-cn', 'tongyi', 'qwen', 'qwen-web'].includes(s)) return 'qianwen-web';
   if (['yuanbao-web', 'yuanbao', 'yuanbao_web', 'yb', 'yb-web'].includes(s)) return 'yuanbao-web';
+  if (['zai', 'z.ai', 'z-ai', 'zai-api', 'zai-api-web', 'zai-open', 'zai_web'].includes(s)) return 'zai';
+  if (['hy4', 'hy4-flash', 'hy4_web', 'hy4-web', 'amd', 'radeon', 'amd-web', 'amd-cloud'].includes(s)) return 'hy4';
   return 'chatglm';
 }
 
@@ -596,10 +599,228 @@ export class YuanbaoBackend extends GLMBackend {
   }
 }
 
-/** 工厂：按 XCAI_MAIN_PROVIDER 选主模型后端（chatglm=GLM；qianwen-web=千问国内版；yuanbao-web=元宝 DeepSeek） */
+/**
+ * 通用「OpenAI 兼容开放平台」后端（Z.AI / AMD GPU Cloud Hy4 等）。
+ * 接口无状态，会话上下文由本进程内 dialog 维护；dialog 会随 state 落盘到
+ * platformSessions['provider|model'].dialog，切走再切回来能接着聊（不再新开对话）。
+ * 思考档位：fast → thinking.type=disabled；deep / max → enabled。
+ */
+export class OpenAICompatBackend extends GLMBackend {
+  constructor(config, log = () => {}, opts = {}) {
+    super(config, log);
+    const o = opts;
+    this.provider = o.provider;
+    this.tag = o.tag;
+    this.model = o.model;
+    this.apiKey = o.apiKey;
+    this.base = o.base;
+    this.vision = Boolean(o.vision);
+    this.visionHint = o.visionHint || '';
+    this.client = new OpenAICompatClient({
+      apiKey: this.apiKey,
+      base: this.base,
+      models: [this.model],
+      timeout: o.timeout,
+      fetchImpl: config.fetchImpl,
+      log,
+    });
+    // 切回旧会话时恢复落盘的对话历史（state.platformSessions[key].dialog）
+    this.dialog = Array.isArray(config.resumeDialog)
+      ? config.resumeDialog.filter((m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string')
+      : [];
+    this.dialogMaxPairs = 20;
+    this.firstTurn = !this.dialog.length;
+    if (this.dialog.length) this.log(`[${this.tag}] 复用已有会话（${this.dialog.length} 条对话）`);
+  }
+
+  /** 无状态 API，没有平台会话 id；会话内容靠 state.platformSessions[key].dialog 续接 */
+  get conversationId() { return ''; }
+
+  /** 供 bot.saveState 落盘本会话的 dialog */
+  exportDialog() { return this.dialog; }
+
+  /** 不接收共享的 ChatGLMClient：本后端走自己的 OpenAI 兼容客户端 */
+  setClient() {}
+
+  _thinkingParam() {
+    return { type: this.thinking === 'fast' ? 'disabled' : 'enabled' };
+  }
+
+  _stateBlock() {
+    const label = { fast: 'fast（思考关闭）', deep: 'deep（思考开启）', max: 'max（思考开启）' }[this.thinking] || this.thinking;
+    return super._stateBlock().replace(/｜思考强度 [^｜\n<]*/, `｜思考强度 ${label}`);
+  }
+
+  async initialize(systemPrompt) {
+    this.systemPrompt = systemPrompt || '';
+    this.log(`[${this.tag}] 会话就绪，模型 ${this.model} / 思考 ${this.thinking}${this.firstTurn ? ' · 首轮会注入完整设定' : ''}`);
+  }
+
+  reset() {
+    this.dialog = [];
+    this.firstTurn = true;
+    this.pendingHistory = null;
+    this._groupContextSent = false;
+    this.log(`[${this.tag}] 已重置会话`);
+  }
+
+  _composeCompatMessages(message, options = {}) {
+    const parts = [];
+    // 降级补记：主模型限流时备用模型替答的几轮，并入下一轮上下文
+    if (this.fallbackLog.length) {
+      const lines = this.fallbackLog.map((x) => `群友说：${x.user.slice(0, 200)}\n你（备用模型）答：${x.reply.slice(0, 200)}`).join('\n---\n');
+      parts.push(`<降级补记>\n刚才主模型限流，下面几轮对话由备用模型替你回应了。接上这个语境继续，不要提"备用模型/降级"这些字，也不要重复那些回答。\n${lines}\n</降级补记>`);
+      this.fallbackLog = [];
+      this.log(`[${this.tag}] 降级补记：${lines.split('\n').length} 行已并入本轮上下文`);
+    }
+    if (!this._groupContextSent) {
+      const groupBlock = this._formatGroupContext();
+      if (groupBlock) {
+        parts.push(groupBlock.trim());
+        this._groupContextSent = true;
+      }
+    }
+    if (this.firstTurn) {
+      const history = this._formatHistory(this.pendingHistory || []);
+      if (history) parts.push(`<群聊记录>\n${history}\n</群聊记录>`);
+      this.firstTurn = false;
+      this.pendingHistory = null;
+      this.log(`[${this.tag}] 首轮：注入完整系统设定 + ${history ? history.split('\n').length : 0} 条历史`);
+    } else if (this.rejoinHistory) {
+      const history = this._formatHistory(this.pendingHistory || []);
+      if (history) parts.push(`<切换补记>\n以下几轮是在别的模型那边聊的，现在回到这个会话继续，别重复已经答过的内容：\n${history}\n</切换补记>`);
+      this.rejoinHistory = false;
+      this.pendingHistory = null;
+    }
+    if (this.promptChanged && this.systemPrompt) {
+      parts.push(`<设定更新>\n${this.systemPrompt}\n</设定更新>\n（上面是更新后的人设与规则，覆盖你之前收到的设定，按它来。不要提这段更新，直接回当前消息。）`);
+      this.promptChanged = false;
+      this.log(`[${this.tag}] 提示词已更新，本轮补发 <设定更新>`);
+    }
+    parts.push(`<规则提醒>\n${this.rulesBrief}\n</规则提醒>`);
+    parts.push(this._stateBlock());
+    parts.push(options.systemEvent
+      ? `<系统事件>\n${message}\n</系统事件>`
+      : `<当前消息>\n${message}\n</当前消息>`);
+
+    const messages = [];
+    if (this.systemPrompt) messages.push({ role: 'system', content: this.systemPrompt });
+    for (const m of this.dialog) messages.push(m);
+    messages.push({ role: 'user', content: parts.join('\n\n') });
+    return messages;
+  }
+
+  /** 把本轮带的图片转成 OpenAI 视觉消息的 content 数组（仅 vision 后端） */
+  _withImages(text, images) {
+    const imgs = (Array.isArray(images) ? images : []).filter((x) => x && x.buffer && x.buffer.length);
+    if (!this.vision || !imgs.length) return null;
+    const content = [];
+    let budget = 6 * 1024 * 1024; // data URL 总量上限，避免请求体过大
+    for (const img of imgs) {
+      const b64 = Buffer.from(img.buffer).toString('base64');
+      if (b64.length > budget) continue;
+      budget -= b64.length;
+      const mime = String(img.mime || 'image/png').split(';')[0] || 'image/png';
+      content.push({ type: 'image_url', image_url: { url: `data:${mime};base64,${b64}` } });
+    }
+    if (!content.length) return null;
+    content.push({ type: 'text', text });
+    return content;
+  }
+
+  _finalizeDialog(userContent, reply) {
+    this.dialog.push({ role: 'user', content: userContent });
+    this.dialog.push({ role: 'assistant', content: reply });
+    const maxMsgs = this.dialogMaxPairs * 2;
+    if (this.dialog.length > maxMsgs) this.dialog = this.dialog.slice(-maxMsgs);
+    this.lastModelUsed = this.model;
+  }
+
+  async ask(message, options = {}) {
+    if (!this.apiKey) {
+      throw new Error(`${this.tag} 缺少 API Key：请设置 ${this.provider === 'hy4' ? 'HY4_API_KEY（或 XCAI_HY4_API_KEY）' : 'ZAI_API_KEY（或 XCAI_ZAI_API_KEY）'}`);
+    }
+    let userMessage = message;
+    const rawImages = Array.isArray(options.images) ? options.images : [];
+    let visionContent = null;
+    if (rawImages.length) {
+      if (this.vision) {
+        visionContent = this._withImages(userMessage, rawImages);
+        if (visionContent) userMessage = userMessage.replace(/\[(图片|表情包): [^\]]+\]/g, '[$1]');
+      } else {
+        userMessage += `\n\n（提示：本轮群友发了图片，但 ${this.model} 是纯文本模型看不了图，别假装看到了；可以诚实说看不了图或请对方文字描述。）`;
+      }
+    }
+    const snapshot = {
+      firstTurn: this.firstTurn,
+      pendingHistory: this.pendingHistory,
+      rejoinHistory: this.rejoinHistory,
+      groupSent: this._groupContextSent,
+      fallbackLog: [...this.fallbackLog],
+    };
+    let reply;
+    let messages;
+    try {
+      messages = this._composeCompatMessages(userMessage, options);
+      if (visionContent) {
+        // 仅把「本轮」的用户消息替换成多模态 content 数组，历史里仍是纯文本
+        const baseText = messages[messages.length - 1].content;
+        const imgsPart = visionContent.slice(0, -1);
+        messages[messages.length - 1] = { role: 'user', content: [...imgsPart, { type: 'text', text: baseText }] };
+      }
+      reply = await this.client.chat(messages, { model: this.model, thinking: this._thinkingParam() });
+    } catch (e) {
+      // 请求失败回滚首轮/补记状态，下一轮重试时仍能带上完整设定与历史
+      this.firstTurn = snapshot.firstTurn;
+      this.pendingHistory = snapshot.pendingHistory;
+      this.rejoinHistory = snapshot.rejoinHistory;
+      this._groupContextSent = snapshot.groupSent;
+      this.fallbackLog = snapshot.fallbackLog;
+      throw e;
+    }
+    // 落盘用纯文本形态（dialog 历史不重复塞图片 base64）
+    const lastContent = messages[messages.length - 1].content;
+    this._finalizeDialog(typeof lastContent === 'string' ? lastContent : userMessage, reply);
+    return reply;
+  }
+}
+
+/** Z.AI 开放平台（provider='zai'，api.z.ai/api/paas/v4，默认 glm-4.7-flash 免费纯文本模型） */
+export class ZaiBackend extends OpenAICompatBackend {
+  constructor(config, log = () => {}) {
+    super(config, log, {
+      provider: 'zai',
+      tag: 'Z.AI',
+      model: String(config.zaiModel || 'glm-4.7-flash').trim() || 'glm-4.7-flash',
+      apiKey: String(config.zaiApiKey || '').trim(),
+      base: String(config.zaiBase || 'https://api.z.ai/api/paas/v4').replace(/\/$/, ''),
+      timeout: Number(config.zaiTimeout) || 60000,
+      vision: false,
+    });
+  }
+}
+
+/** AMD GPU Cloud（provider='hy4'，developer.amd.com.cn/radeon/api/v1，默认 Hy4-flash，支持视觉/思考） */
+export class Hy4Backend extends OpenAICompatBackend {
+  constructor(config, log = () => {}) {
+    super(config, log, {
+      provider: 'hy4',
+      tag: 'Hy4',
+      model: String(config.hy4Model || 'Hy4-flash').trim() || 'Hy4-flash',
+      apiKey: String(config.hy4ApiKey || '').trim(),
+      base: String(config.hy4Base || 'https://developer.amd.com.cn/radeon/api/v1').replace(/\/$/, ''),
+      timeout: Number(config.hy4Timeout) || 60000,
+      vision: true,
+    });
+  }
+}
+
+/** 工厂：按 XCAI_MAIN_PROVIDER 选主模型后端（chatglm=GLM；qianwen-web=千问国内版；yuanbao-web=元宝 DeepSeek；zai=Z.AI；hy4=AMD Hy4-flash） */
 export function createBackend(config, log) {
   const p = normalizeMainProvider(config.mainProvider);
   if (p === 'qianwen-web') return new QianwenBackend(config, log);
   if (p === 'yuanbao-web') return new YuanbaoBackend(config, log);
+  if (p === 'zai') return new ZaiBackend(config, log);
+  if (p === 'hy4') return new Hy4Backend(config, log);
   return new GLMBackend(config, log);
 }

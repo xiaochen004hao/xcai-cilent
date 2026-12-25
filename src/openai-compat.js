@@ -1,7 +1,9 @@
 /**
  * 通用 OpenAI 兼容客户端 —— 主对话限流时的备用通道。
  *
- * 兼容任何"OpenAI 格式 chat/completions"的服务商，实测核准的两个：
+ * 兼容任何"OpenAI 格式 chat/completions"的服务商，实测核准的：
+ * - Z.AI 开放平台：base https://api.z.ai/api/paas/v4，模型 glm-4.7-flash（免费）
+ * - AMD GPU Cloud：base https://developer.amd.com.cn/radeon/api/v1，模型 Hy4-flash
  * - DeepSeek：base https://api.deepseek.com，模型 deepseek-chat / deepseek-reasoner，
  *   key 在 platform.deepseek.com 申请（充值制，很便宜）
  * - 豆包（火山方舟）：base https://ark.cn-beijing.volces.com/api/v3，
@@ -46,7 +48,7 @@ export class OpenAICompatClient {
    * 调 chat/completions，返回 assistant 文本。
    * 多模型接力：按 models 顺序尝试，429/网络错误换下一个；鉴权失败直接抛（触发熔断）。
    */
-  async chat(messages, { model, maxTokens } = {}) {
+  async chat(messages, { model, maxTokens, thinking } = {}) {
     if (!this.apiKey || !this.base) throw new Error('备用通道未配置（XCAI_FALLBACK_KEY / XCAI_FALLBACK_BASE）');
     if (Date.now() < this.disabledUntil) {
       throw new Error(`备用通道熔断中（${this.lastError || '先前出错'}）`);
@@ -55,7 +57,7 @@ export class OpenAICompatClient {
     let lastErr = null;
     for (const m of candidates) {
       try {
-        return await this._chatOne(m, messages, { maxTokens });
+        return await this._chatOne(m, messages, { maxTokens, thinking });
       } catch (e) {
         lastErr = e;
         const msg = String(e.message || e);
@@ -68,9 +70,15 @@ export class OpenAICompatClient {
     throw lastErr || new Error('备用通道全部候选模型都失败了');
   }
 
-  async _chatOne(m, messages, { maxTokens } = {}) {
+  async _chatOne(m, messages, { maxTokens, thinking } = {}, retried = false) {
     const body = { model: m, messages, stream: false };
     if (maxTokens) body.max_tokens = maxTokens;
+    // GLM-4.7 系列与 Hy4-flash 默认都会思考：本方法非流式、只取正文 content，不消费 reasoning。
+    // 默认关闭思考直接拿正文（降级要快）；主模型后端会按思考档位显式传 thinking 覆盖。
+    let think = thinking;
+    if (think === undefined && /^(?:glm-4\.7|hy4)/i.test(m)) think = { type: 'disabled' };
+    if (typeof think === 'string') think = { type: think };
+    if (think) body.thinking = think;
 
     let res;
     try {
@@ -90,7 +98,10 @@ export class OpenAICompatClient {
     const text = await res.text();
     if (!res.ok) {
       let detail = text.slice(0, 200);
-      try { const j = JSON.parse(text); detail = j.error?.message || j.message || detail; } catch { /* 原样 */ }
+      try {
+        const j = JSON.parse(text);
+        detail = j.error?.message || j.message || (Array.isArray(j.error?.issues) ? j.error.issues[0]?.message : '') || detail;
+      } catch { /* 原样 */ }
       if (res.status === 401 || res.status === 403) {
         this.disableFor(10 * 60 * 1000, `Key 无效/无权限 HTTP ${res.status}`);
         throw new Error(`鉴权失败 HTTP ${res.status}: ${detail}`);
@@ -106,6 +117,12 @@ export class OpenAICompatClient {
     }
     // deepseek-reasoner 等推理模型会输出 <think>…</think> 思考块——剥掉只留正文
     content = content.replace(/<think>[\s\S]*?<\/think>\s*/g, '').trim();
+    // 思考占满输出预算导致正文为空：关闭思考再试一次（只重试一次）
+    const reasoning = data?.choices?.[0]?.message?.reasoning || data?.choices?.[0]?.message?.reasoning_content || '';
+    if (!content && reasoning && !retried && body.thinking?.type !== 'disabled' && /^(?:glm-4\.7|hy4)/i.test(m)) {
+      this.log(`模型 ${m} 思考占满输出导致正文为空，关闭思考重试一次`);
+      return this._chatOne(m, messages, { maxTokens, thinking: { type: 'disabled' } }, true);
+    }
     if (!content) throw new Error(`回复为空（${m}）`);
     this.lastModelUsed = m;
     return content;

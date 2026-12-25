@@ -248,7 +248,7 @@ export class XCAIBot {
     // 每个群机器人的角色（admin/member/unknown）：管理员工具门禁 + 每轮状态提示用
     this._roles = new Map();
     this._stateDirty = false;
-    // 主模型提供方（XCAI_MAIN_PROVIDER）：chatglm / qianwen-web / yuanbao-web；缺凭证自动回退
+    // 主模型提供方（XCAI_MAIN_PROVIDER）：chatglm / qianwen-web / yuanbao-web / zai；缺凭证自动回退
     this.mainProvider = normalizeMainProvider(this.config.mainProvider);
     // 千问国内版凭证：Cookie + 用户 id + 设备 id（npm run qianwen:login 导出）
     this.qianwenReady = Boolean(this.config.qianwenCookie && this.config.qianwenUserId && this.config.qianwenDeviceId);
@@ -260,6 +260,18 @@ export class XCAIBot {
     this.yuanbaoReady = Boolean(this.config.yuanbaoCookie && Object.keys(this.config.yuanbaoHeaders || {}).length);
     if (this.mainProvider === 'yuanbao-web' && !this.yuanbaoReady) {
       this.log.warn('XCAI_MAIN_PROVIDER=yuanbao-web 但未配置元宝凭证（运行 npm run yuanbao:login 导出 .state/yuanbao-session.json），已回退为主模型');
+      this.mainProvider = 'chatglm';
+    }
+    // Z.AI 开放平台（GLM-4.7-Flash 免费模型）：API Key 为 ZAI_API_KEY（或 XCAI_ZAI_API_KEY）
+    this.zaiReady = Boolean(String(this.config.zaiApiKey || '').trim());
+    if (this.mainProvider === 'zai' && !this.zaiReady) {
+      this.log.warn('XCAI_MAIN_PROVIDER=zai 但未配置 Z.AI API Key（ZAI_API_KEY），已回退为 chatglm 主模型');
+      this.mainProvider = 'chatglm';
+    }
+    // AMD GPU Cloud（Hy4-flash）：API Key 为 HY4_API_KEY（或 XCAI_HY4_API_KEY）
+    this.hy4Ready = Boolean(String(this.config.hy4ApiKey || '').trim());
+    if (this.mainProvider === 'hy4' && !this.hy4Ready) {
+      this.log.warn('XCAI_MAIN_PROVIDER=hy4 但未配置 AMD Hy4 API Key（HY4_API_KEY），已回退为 chatglm 主模型');
       this.mainProvider = 'chatglm';
     }
     this.config.mainProvider = this.mainProvider;
@@ -300,7 +312,11 @@ export class XCAIBot {
       ? `千问国内版 qianwen.com（${qianwenModelLabel(this.config.qianwenModel)}）`
       : this.mainProvider === 'yuanbao-web'
         ? '腾讯元宝 yuanbao.tencent.com（DeepSeek 思考模式）'
-        : `chatglm.cn ${this.config.model}`;
+        : this.mainProvider === 'zai'
+          ? `Z.AI 开放平台 api.z.ai（${this.config.zaiModel || 'glm-4.7-flash'}）`
+          : this.mainProvider === 'hy4'
+            ? `AMD GPU Cloud（${this.config.hy4Model || 'Hy4-flash'}）`
+            : `chatglm.cn ${this.config.model}`;
     this.log.info(`主模型提供方: ${providerDesc}`);
     this.state = { lastIds: {}, sessions: {}, groupSettings: {} };
     this.toolRunner = createToolRunner({
@@ -312,7 +328,7 @@ export class XCAIBot {
       runPythonTimeout: 2000,
       timezone: this.config.timezone,
     });
-    // 主对话限流降级通道（可选）：OpenAI 兼容（GLM-4-Flash 等）+ 千问国内版（QianwenWebClient），
+    // 主对话限流降级通道（可选）：OpenAI 兼容（Z.AI GLM-4.7-Flash 等）+ 千问国内版（QianwenWebClient），
     // 按 XCAI_FALLBACK_PROVIDER 或自动顺序串成 FallbackChain（一家失败换下一家）
     this.fallback = this._buildFallback();
     // 已发过宣传的会话：内存去重 + 落盘去重（重启也不能再发一遍）
@@ -416,10 +432,20 @@ export class XCAIBot {
     for (const [id, s] of [...this.sessions]) {
       const saved = merged?.sessions?.[id] || {};
       const prov = s.backend?.provider || 'chatglm';
-      const model = (prov === 'qianwen-web' || prov === 'yuanbao-web') ? (s.backend?.model || '') : (s.backend?.config?.model || '');
+      const model = this._backendModel(s.backend || {});
       const slot = saved.platformSessions?.[`${prov}|${model}`];
       const metaOk = !saved.aiProvider || (saved.aiProvider === prov && (!saved.aiModel || saved.aiModel === model));
       const legacyOk = metaOk && (saved.aiProvider === prov);
+      if (prov === 'zai' || prov === 'hy4') {
+        // 无状态后端：只有合并进来更长的 dialog 历史时才丢弃空闲会话，让下条消息按新历史重建
+        const wantLen = Array.isArray(slot?.dialog) ? slot.dialog.length : 0;
+        const curLen = typeof s.backend?.exportDialog === 'function' ? s.backend.exportDialog().length : 0;
+        if (wantLen > curLen && !s.processing) {
+          this.sessions.delete(id);
+          dropped += 1;
+        }
+        continue;
+      }
       const want = prov === 'qianwen-web'
         ? (slot?.sessionId || (legacyOk ? saved.qianwenSessionId : '') || '')
         : prov === 'yuanbao-web'
@@ -574,6 +600,12 @@ export class XCAIBot {
         const gs = this.getGroupSettings(id);
         if (gs.provider === 'auto' && !gs.model && s.backend?.provider === 'chatglm' && s.backend?.config) s.backend.config.model = m;
       }
+      // 控制台「默认 GLM 模型」同时可改 Z.AI / Hy4 模型（仅对未单独设定模型的群）
+      for (const [id, s] of this.sessions) {
+        const gs = this.getGroupSettings(id);
+        if (gs.provider === 'zai' && !gs.model && s.backend?.provider === 'zai') s.backend.model = m;
+        if (gs.provider === 'hy4' && !gs.model && s.backend?.provider === 'hy4') s.backend.model = m;
+      }
     }
     // 备用通道（可选）
     let fbTouched = false;
@@ -670,26 +702,50 @@ export class XCAIBot {
   }
 
   /**
-   * 组装备用通道：支持 OpenAI 兼容服务商、千问国内版（qianwen-web）与元宝（yuanbao-web）。
-   * 顺序优先级：XCAI_FALLBACK_PROVIDER（逗号分隔）> 自动（配了 OpenAI 就 OpenAI，再加千问/元宝）。
+   * 组装备用通道：支持 OpenAI 兼容服务商、Z.AI（zai，GLM-4.7-Flash 免费模型）、千问国内版（qianwen-web）与元宝（yuanbao-web）。
+   * 顺序优先级：XCAI_FALLBACK_PROVIDER（逗号分隔）> 自动（配了 OpenAI 就 OpenAI，再加 Z.AI / 千问 / 元宝）。
    * 缺凭证的 provider 会被跳过；一个都没有返回 null。
    */
   _buildFallback() {
     const c = this.config;
     const hasOpenAI = Boolean(c.fallbackKey && c.fallbackBase);
+    const hasZai = Boolean(String(c.zaiApiKey || '').trim());
+    const hasHy4 = Boolean(String(c.hy4ApiKey || '').trim());
     const hasQianwen = Boolean(c.qianwenCookie && c.qianwenUserId && c.qianwenDeviceId);
     const hasYuanbao = Boolean(c.yuanbaoCookie && Object.keys(c.yuanbaoHeaders || {}).length);
     const wanted = String(c.fallbackProvider || '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
     const mainProv = normalizeMainProvider(c.mainProvider);
     const order = wanted.length ? wanted : [
       hasOpenAI && 'openai',
+      hasZai && mainProv !== 'zai' && 'zai',
+      hasHy4 && mainProv !== 'hy4' && 'hy4',
       hasQianwen && mainProv !== 'qianwen-web' && 'qianwen-web',
       hasYuanbao && mainProv !== 'yuanbao-web' && 'yuanbao-web',
     ].filter(Boolean);
 
     const providers = [];
     for (const name of order) {
-      if ((name === 'openai' || name === 'compat') && hasOpenAI) {
+      if ((name === 'zai' || name === 'z.ai' || name === 'z-ai') && hasZai && mainProv !== 'zai') {
+        // Z.AI 开放平台（GLM-4.7-Flash 免费模型）：自动串进备用链，主模型限流时顶上
+        providers.push(new OpenAICompatClient({
+          apiKey: c.zaiApiKey,
+          base: c.zaiBase || 'https://api.z.ai/api/paas/v4',
+          models: [c.zaiModel || 'glm-4.7-flash'],
+          timeout: Number(c.zaiTimeout) || 60000,
+          fetchImpl: c.fetchImpl,
+          log: (...a) => this.log.warn('[Z.AI降级]', ...a),
+        }));
+      } else if ((name === 'hy4' || name === 'hy4-flash' || name === 'amd') && hasHy4 && mainProv !== 'hy4') {
+        // AMD GPU Cloud（Hy4-flash）：自动串进备用链
+        providers.push(new OpenAICompatClient({
+          apiKey: c.hy4ApiKey,
+          base: c.hy4Base || 'https://developer.amd.com.cn/radeon/api/v1',
+          models: [c.hy4Model || 'Hy4-flash'],
+          timeout: Number(c.hy4Timeout) || 60000,
+          fetchImpl: c.fetchImpl,
+          log: (...a) => this.log.warn('[Hy4降级]', ...a),
+        }));
+      } else if ((name === 'openai' || name === 'compat') && hasOpenAI) {
         providers.push(new OpenAICompatClient({
           apiKey: c.fallbackKey,
           base: c.fallbackBase,
@@ -758,6 +814,38 @@ export class XCAIBot {
     return fresh;
   }
 
+  /** 给某个后端挑它的模型 id：千问/元宝/Z.AI/Hy4 用 backend.model，GLM 用 backend.config.model */
+  _backendModel(b) {
+    const prov = b?.provider || 'chatglm';
+    return (prov === 'qianwen-web' || prov === 'yuanbao-web' || prov === 'zai' || prov === 'hy4')
+      ? String(b?.model || '')
+      : String(b?.config?.model || '');
+  }
+
+  /** 某群某「平台|模型」槽位里保存的续接上下文（会话 id / 无状态后端的 dialog） */
+  _slotInfo(saved, ps, platformKey, provider, samePlatform, legacyOk) {
+    const slot = ps[platformKey] || null;
+    const info = {
+      resumeId: '', resumeQianwenSessionId: '', resumeQianwenParentReqId: '',
+      resumeYuanbaoConversationId: '', resumeDialog: [],
+    };
+    if (provider === 'hy4') {
+      // Hy4 支持视觉；若槽位缺历史但旧槽有（例如从纯文本 Z.AI 切过来后的首次），不强求
+      info.resumeDialog = Array.isArray(slot?.dialog) ? slot.dialog : [];
+    } else if (provider === 'zai') {
+      info.resumeDialog = Array.isArray(slot?.dialog) ? slot.dialog : [];
+    } else if (provider === 'chatglm') {
+      info.resumeId = slot?.conversationId || ((samePlatform || legacyOk) ? (saved.glmConversationId || '') : '');
+    } else if (provider === 'yuanbao-web') {
+      info.resumeYuanbaoConversationId = slot?.conversationId || ((samePlatform || legacyOk) ? (saved.yuanbaoConversationId || '') : '');
+    } else {
+      info.resumeQianwenSessionId = slot?.sessionId || ((samePlatform || legacyOk) ? (saved.qianwenSessionId || '') : '');
+      info.resumeQianwenParentReqId = slot?.parentReqId || ((samePlatform || legacyOk) ? (saved.qianwenParentReqId || '') : '');
+      if (!info.resumeQianwenSessionId) info.resumeQianwenParentReqId = '';
+    }
+    return info;
+  }
+
   /** 每个群一个独立 Session；重启后按「平台|模型」各自的会话槽续接（来回切换不丢会话） */
   getSession(conversationId) {
     const cid = String(conversationId);
@@ -767,9 +855,7 @@ export class XCAIBot {
     const existing = this.sessions.get(cid);
     if (existing) {
       const eb = existing.backend || {};
-      const existModel = (eb.provider === 'qianwen-web' || eb.provider === 'yuanbao-web')
-        ? (eb.model || '') : (eb.config?.model || '');
-      const existKey = `${eb.provider || 'chatglm'}|${existModel}`;
+      const existKey = `${eb.provider || 'chatglm'}|${this._backendModel(eb)}`;
       if (existKey === platformKey) {
         this.log.debug(`复用已加载的群会话 ${cid}`);
         return existing;
@@ -786,7 +872,9 @@ export class XCAIBot {
     const lastModel = saved.aiModel
       || (savedProvider === 'qianwen-web' ? 'tongyi-qwen38-flash-model'
         : savedProvider === 'yuanbao-web' ? (this.config.yuanbaoChatModelId || 'deep_seek')
-          : (savedProvider === 'chatglm' ? (this.config.model || 'glm-5.4') : ''));
+          : savedProvider === 'zai' ? (this.config.zaiModel || 'glm-4.7-flash')
+            : savedProvider === 'hy4' ? (this.config.hy4Model || 'Hy4-flash')
+              : (savedProvider === 'chatglm' ? (this.config.model || 'glm-5.4') : ''));
     const lastKey = savedProvider ? `${savedProvider}|${lastModel}` : '';
     const samePlatform = lastKey === platformKey;
     const ps = (saved.platformSessions && typeof saved.platformSessions === 'object') ? saved.platformSessions : {};
@@ -797,31 +885,23 @@ export class XCAIBot {
       || (provider === 'chatglm' && saved.aiProvider === 'chatglm')
       || (!saved.aiProvider && provider === 'chatglm')
     );
-    let resumeId = '';
-    let resumeQianwenSessionId = '';
-    let resumeQianwenParentReqId = '';
-    let resumeYuanbaoConversationId = '';
-    if (provider === 'chatglm') {
-      resumeId = slot?.conversationId || ((samePlatform || legacyOk) ? (saved.glmConversationId || '') : '');
-    } else if (provider === 'yuanbao-web') {
-      resumeYuanbaoConversationId = slot?.conversationId || ((samePlatform || legacyOk) ? (saved.yuanbaoConversationId || '') : '');
-    } else {
-      resumeQianwenSessionId = slot?.sessionId || ((samePlatform || legacyOk) ? (saved.qianwenSessionId || '') : '');
-      resumeQianwenParentReqId = slot?.parentReqId || ((samePlatform || legacyOk) ? (saved.qianwenParentReqId || '') : '');
-      if (!resumeQianwenSessionId) resumeQianwenParentReqId = '';
-    }
-    const hasResume = Boolean(resumeId || resumeQianwenSessionId || resumeYuanbaoConversationId);
+    const info = this._slotInfo(saved, ps, platformKey, provider, samePlatform, legacyOk);
+    const {
+      resumeId, resumeQianwenSessionId, resumeQianwenParentReqId,
+      resumeYuanbaoConversationId, resumeDialog,
+    } = info;
+    const hasResume = Boolean(resumeId || resumeQianwenSessionId || resumeYuanbaoConversationId || resumeDialog.length);
     const platformChanged = Boolean(lastKey && lastKey !== platformKey);
     const rejoinHistory = Boolean(hasResume && platformChanged);
     const promptChanged = Boolean(hasResume && saved.promptHash && saved.promptHash !== this.promptHash);
-    const providerLabel = provider === 'qianwen-web' ? '千问' : provider === 'yuanbao-web' ? '元宝' : 'GLM';
+    const providerLabel = provider === 'qianwen-web' ? '千问' : provider === 'yuanbao-web' ? '元宝' : provider === 'zai' ? 'Z.AI' : provider === 'hy4' ? 'Hy4' : 'GLM';
     const modelLabel = provider === 'yuanbao-web' ? 'DeepSeek思考' : provider === 'qianwen-web' ? qianwenModelLabel(eff.model) : eff.model;
     const fromLabel = lastKey
       ? (lastKey.startsWith('qianwen-web|') ? `千问 ${qianwenModelLabel(lastModel)}`
-        : lastKey.startsWith('yuanbao-web|') ? '元宝 DeepSeek思考' : `GLM ${lastModel}`)
+        : lastKey.startsWith('yuanbao-web|') ? '元宝 DeepSeek思考' : lastKey.startsWith('zai|') ? `Z.AI ${lastModel}` : lastKey.startsWith('hy4|') ? `Hy4 ${lastModel}` : `GLM ${lastModel}`)
       : '';
     this.log.info(
-      `群 ${cid} ⇄ ${providerLabel} ${hasResume ? shortId(resumeId || resumeQianwenSessionId || resumeYuanbaoConversationId) : '（新建）'}`
+      `群 ${cid} ⇄ ${providerLabel} ${hasResume ? (shortId(resumeId || resumeQianwenSessionId || resumeYuanbaoConversationId) || `对话 ${resumeDialog.length} 条`) : '（新建）'}`
       + ` · 模型 ${modelLabel} · 思考 ${eff.thinking}`
       + (platformChanged ? ` · 切换（${fromLabel} → ${providerLabel} ${modelLabel}）` : '')
       + (rejoinHistory ? '，续接对应会话并补记最近群聊' : promptChanged ? ' · 提示词已更新，下轮补发设定' : '')
@@ -834,11 +914,14 @@ export class XCAIBot {
         mainProvider: provider,
         thinking: eff.thinking,
         model: provider === 'chatglm' ? eff.model : (this.config.model || 'glm-5.4'),
+        zaiModel: provider === 'zai' ? eff.model : (this.config.zaiModel || 'glm-4.7-flash'),
+        hy4Model: provider === 'hy4' ? eff.model : (this.config.hy4Model || 'Hy4-flash'),
         qianwenModel: provider === 'qianwen-web' ? eff.model : (this.config.qianwenModel || 'tongyi-qwen38-flash-model'),
         resumeConversationId: resumeId,
         resumeQianwenSessionId,
         resumeQianwenParentReqId,
         resumeYuanbaoConversationId,
+        resumeDialog,
         rejoinHistory,
         promptChanged,
         qianwenClient: this.qianwenClient,
@@ -1126,13 +1209,15 @@ export class XCAIBot {
   }
 
   // ------------------------------------------------------------------ 每群模型设置
-  /** 某群的控制台设置：{enabled, provider(auto|qianwen-web|yuanbao-web|chatglm), model, thinking} */
+  /** 某群的控制台设置：{enabled, provider(auto|qianwen-web|yuanbao-web|zai|hy4|chatglm), model, thinking} */
   getGroupSettings(cid) {
     const raw = this.state?.groupSettings?.[String(cid)] || {};
     const p = String(raw.provider || '').trim().toLowerCase();
     const provider = (p === 'qianwen-web' || p === 'qianwen' || p === 'qwen-web') ? 'qianwen-web'
       : (p === 'yuanbao-web' || p === 'yuanbao' || p === 'yb') ? 'yuanbao-web'
-        : (p === 'chatglm' || p === 'glm') ? 'chatglm' : 'auto';
+        : (p === 'zai' || p === 'z.ai' || p === 'z-ai') ? 'zai'
+          : (p === 'hy4' || p === 'hy4-flash' || p === 'amd' || p === 'radeon') ? 'hy4'
+            : (p === 'chatglm' || p === 'glm') ? 'chatglm' : 'auto';
     return {
       enabled: raw.enabled !== false,
       provider,
@@ -1148,11 +1233,17 @@ export class XCAIBot {
     let provider = gs.provider === 'auto' ? this.mainProvider : gs.provider;
     if (provider === 'qianwen-web' && !this.qianwenReady) provider = 'chatglm';
     if (provider === 'yuanbao-web' && !this.yuanbaoReady) provider = 'chatglm';
+    if (provider === 'zai' && !this.zaiReady) provider = 'chatglm';
+    if (provider === 'hy4' && !this.hy4Ready) provider = 'chatglm';
     const model = provider === 'qianwen-web'
       ? (gs.model || this.config.qianwenModel || 'tongyi-qwen38-flash-model')
       : provider === 'yuanbao-web'
         ? (gs.model || this.config.yuanbaoChatModelId || 'deep_seek')
-        : (gs.model || this.config.model || 'glm-5.4');
+        : provider === 'zai'
+          ? (gs.model || this.config.zaiModel || 'glm-4.7-flash')
+          : provider === 'hy4'
+            ? (gs.model || this.config.hy4Model || 'Hy4-flash')
+            : (gs.model || this.config.model || 'glm-5.4');
     const savedThinking = normalizeThinkingLevel(this.state?.sessions?.[String(cid)]?.thinking) || '';
     const thinking = gs.thinking || savedThinking || normalizeThinkingLevel(this.config.thinking) || 'fast';
     return { ...gs, provider, model, thinking };
@@ -1171,8 +1262,10 @@ export class XCAIBot {
       if (p === 'auto' || p === 'inherit' || p === '') next.provider = 'auto';
       else if (p === 'qianwen-web' || p === 'qianwen' || p === 'qwen-web' || p === 'tongyi') next.provider = 'qianwen-web';
       else if (p === 'yuanbao-web' || p === 'yuanbao' || p === 'yb') next.provider = 'yuanbao-web';
+      else if (p === 'zai' || p === 'z.ai' || p === 'z-ai') next.provider = 'zai';
+      else if (p === 'hy4' || p === 'hy4-flash' || p === 'amd' || p === 'radeon') next.provider = 'hy4';
       else if (p === 'chatglm' || p === 'glm') next.provider = 'chatglm';
-      else throw new Error('provider 只能是 auto / qianwen-web / yuanbao-web / chatglm');
+      else throw new Error('provider 只能是 auto / qianwen-web / yuanbao-web / zai / hy4 / chatglm');
     }
     if (patch.model !== undefined) {
       const m = String(patch.model || '').trim();
@@ -1194,11 +1287,10 @@ export class XCAIBot {
     if (live) {
       if (eff.thinking && live.backend?.thinking !== eff.thinking) live.backend?.setThinking?.(eff.thinking);
       const liveProv = live.backend?.provider || 'chatglm';
-      const liveModel = (liveProv === 'qianwen-web' || liveProv === 'yuanbao-web')
-        ? (live.backend?.model || '') : (live.backend?.config?.model || '');
+      const liveModel = this._backendModel(live.backend || {});
       if ((liveProv !== eff.provider || liveModel !== eff.model) && !live.processing) {
         this.sessions.delete(id);
-        this.log.info(`群 ${id} 模型设置变更（${liveProv}|${liveModel} → ${eff.provider}|${eff.model}），下条消息将新建对应会话`);
+        this.log.info(`群 ${id} 模型设置变更（${liveProv}|${liveModel} → ${eff.provider}|${eff.model}），下条消息将切换对应会话`);
       }
     }
     await this.saveState();
@@ -1213,37 +1305,55 @@ export class XCAIBot {
       // 否则"进程刚起、某个群还没建 Session，但私聊宣传先触发了一次 saveState"时，
       // 会把其它群已保存的 glmConversationId 全冲掉（重启就变成新会话）。
       const sessions = { ...(this.state.sessions || {}) };
+      // 关键：用内存里最新的 state.sessions 条目覆盖磁盘旧值 —— 否则切换模型/清空记忆后
+      // 磁盘上的旧 aiProvider/aiModel 会把这次切换又冲掉（同步/导出拿到旧值）。
       for (const [id, s] of this.sessions) {
-        const prev = sessions[id] || {};
+        const disk = sessions[id] || {};
+        const prev = { ...(this.state?.sessions?.[id] || {}), ...disk };
         const b = s.backend || {};
-        const isQianwen = b.provider === 'qianwen-web';
-        const isYuanbao = b.provider === 'yuanbao-web';
-        const modelNow = isQianwen
-          ? (b.model || this.config.qianwenModel || 'tongyi-qwen38-flash-model')
-          : isYuanbao
-            ? (b.model || this.config.yuanbaoChatModelId || 'deep_seek')
-            : (b.config?.model || this.config.model || 'glm-5.4');
-        const platformKey = `${b.provider || 'chatglm'}|${modelNow}`;
+        const prov = b.provider || 'chatglm';
+        const isQianwen = prov === 'qianwen-web';
+        const isYuanbao = prov === 'yuanbao-web';
+        const isCompat = prov === 'zai' || prov === 'hy4';
+        const modelNow = this._backendModel(b)
+          || (isQianwen ? (this.config.qianwenModel || 'tongyi-qwen38-flash-model')
+            : isYuanbao ? (this.config.yuanbaoChatModelId || 'deep_seek')
+              : prov === 'zai' ? (this.config.zaiModel || 'glm-4.7-flash')
+                : prov === 'hy4' ? (this.config.hy4Model || 'Hy4-flash')
+                  : (this.config.model || 'glm-5.4'));
+        const platformKey = `${prov}|${modelNow}`;
         const now = new Date().toISOString();
         const prevPlatformSessions = (prev.platformSessions && typeof prev.platformSessions === 'object')
           ? prev.platformSessions : {};
-        const platformSlot = isQianwen
-          ? { sessionId: b.conversationId || '', parentReqId: b.parentId || '', updatedAt: now }
-          : { conversationId: b.conversationId || '', updatedAt: now };
-        // 同一平台/模型没成功建会话时保留旧槽位，别用空 id 覆盖
-        const hasLiveId = Boolean(b.conversationId);
         const platformSessions = { ...prevPlatformSessions };
-        if (hasLiveId || !prevPlatformSessions[platformKey]) platformSessions[platformKey] = platformSlot;
+        if (isCompat) {
+          // 无状态后端（Z.AI / Hy4）：把进程内 dialog 历史整份落盘到该「平台|模型」槽位，
+          // 切走再切回来时能恢复上下文（否则每次切回都像新开对话）。
+          const dialog = typeof b.exportDialog === 'function' ? b.exportDialog() : [];
+          platformSessions[platformKey] = {
+            provider: prov,
+            model: modelNow,
+            dialog: Array.isArray(dialog) ? dialog.slice(-40) : [],
+            updatedAt: now,
+          };
+        } else {
+          const platformSlot = isQianwen
+            ? { sessionId: b.conversationId || '', parentReqId: b.parentId || '', updatedAt: now }
+            : { conversationId: b.conversationId || '', updatedAt: now };
+          // 同一平台/模型没成功建会话时保留旧槽位，别用空 id 覆盖
+          const hasLiveId = Boolean(b.conversationId);
+          if (hasLiveId || !platformSessions[platformKey]) platformSessions[platformKey] = platformSlot;
+        }
         sessions[id] = {
           ...prev,
           messageCount: s.messageCount,
           createdAt: s.createdAt,
           promptHash: this.promptHash,
-          // 当前这个群由哪个模型提供方/哪个模型服务（chatglm / qianwen-web / yuanbao-web）；切回来时据此判断是否续接
-          aiProvider: b.provider || 'chatglm',
+          // 当前这个群由哪个模型提供方/哪个模型服务；切回来时据此判断是否续接
+          aiProvider: prov,
           aiModel: modelNow,
           // 各家的会话 id 分开存：切换模型不会把另一家的会话记录冲掉
-          glmConversationId: (isQianwen || isYuanbao) ? (prev.glmConversationId || '') : (b.conversationId || ''),
+          glmConversationId: (isQianwen || isYuanbao || isCompat) ? (prev.glmConversationId || '') : (b.conversationId || ''),
           qianwenSessionId: isQianwen ? (b.conversationId || '') : (prev.qianwenSessionId || ''),
           qianwenParentReqId: isQianwen ? (b.parentId || '') : (prev.qianwenParentReqId || ''),
           yuanbaoConversationId: isYuanbao ? (b.conversationId || '') : (prev.yuanbaoConversationId || ''),
@@ -1270,6 +1380,9 @@ export class XCAIBot {
       // 目录可能还不存在（首次运行 / 新容器），必须先建
       await mkdir(dirname(this.config.stateFile), { recursive: true });
       await writeFile(this.config.stateFile, JSON.stringify(state, null, 2), 'utf8');
+      // 回写内存 state：下次 saveState 继承到最新值（否则切换/清空后又被磁盘旧值带偏）
+      this.state.sessions = sessions;
+      this.state.updatedAt = state.updatedAt;
       this._stateDirty = true;
     } catch (e) {
       this.log.warn('保存状态失败:', e.message);
@@ -1902,7 +2015,7 @@ export class Session {
       let answer = await this._ask(offlinePrefix + question, false, { images });
       this._rateLimitedUntil = 0; // 成功一次就解除冷却
       this._resetRateLimitState(); // 退避计数 + 断流提示标记一并清零
-      this.log.info(`← ${this.backend?.provider === 'qianwen-web' ? '千问' : this.backend?.provider === 'yuanbao-web' ? '元宝' : 'GLM'} ${((Date.now() - t0) / 1000).toFixed(1)}s · ${String(answer).length} 字 · ${preview(answer, 140)}`);
+      this.log.info(`← ${this.backend?.provider === 'qianwen-web' ? '千问' : this.backend?.provider === 'yuanbao-web' ? '元宝' : this.backend?.provider === 'zai' ? 'Z.AI' : this.backend?.provider === 'hy4' ? 'Hy4' : 'GLM'} ${((Date.now() - t0) / 1000).toFixed(1)}s · ${String(answer).length} 字 · ${preview(answer, 140)}`);
 
       // 3) 工具调用循环（Scratch: repeatUntil(size(分词) < 2)）
       // 原版每轮开头先判断分词长度：<2 时整个循环体都不执行，最终回复只发一次。
@@ -2049,7 +2162,7 @@ export class Session {
         const toolContext = resultParts.join('\n');
         t0 = Date.now();
         answer = await this._ask(toolContext, true);
-        this.log.info(`← ${this.backend?.provider === 'qianwen-web' ? '千问' : this.backend?.provider === 'yuanbao-web' ? '元宝' : 'GLM'} 续问 ${((Date.now() - t0) / 1000).toFixed(1)}s · ${String(answer).length} 字 · ${preview(answer, 120)}`);
+        this.log.info(`← ${this.backend?.provider === 'qianwen-web' ? '千问' : this.backend?.provider === 'yuanbao-web' ? '元宝' : this.backend?.provider === 'zai' ? 'Z.AI' : this.backend?.provider === 'hy4' ? 'Hy4' : 'GLM'} 续问 ${((Date.now() - t0) / 1000).toFixed(1)}s · ${String(answer).length} 字 · ${preview(answer, 120)}`);
         rounds += 1;
       }
       if (rounds >= this.bot.config.maxToolRounds) {
@@ -2148,7 +2261,8 @@ export class Session {
       const fb = this.bot.fallback;
       const emsg = String(e.message || e);
       const mainDown = RATE_LIMIT_RE.test(emsg) || /鉴权失败|HTTP 401/.test(emsg)
-        || this.backend?.provider === 'qianwen-web' || this.backend?.provider === 'yuanbao-web';
+        || this.backend?.provider === 'qianwen-web' || this.backend?.provider === 'yuanbao-web'
+        || this.backend?.provider === 'zai' || this.backend?.provider === 'hy4';
       if (fb?.available && mainDown) {
         this.log.warn(`主模型限流/异常（${preview(emsg, 80)}），降级到备用通道 ${fb.models.join('→')} 顶一轮`);
         let history = [];
@@ -2249,6 +2363,20 @@ export class Session {
     const out = [];
     const forQianwen = this.backend?.provider === 'qianwen-web';
     const forYuanbao = this.backend?.provider === 'yuanbao-web';
+    const forZai = this.backend?.provider === 'zai';
+    // hy4 走下面的通用下载分支（if (this.backend?.provider === 'hy4') 返回 {buffer}）
+    if (forZai) {
+      // Z.AI GLM-4.7-Flash 为纯文本模型（输入仅文本）：不必下载/上传，
+      // 只返回 unsupported 标记，由 ZaiBackend 提示模型「这轮有图但看不了，别装看见」。
+      const marked = items.map((it) => ({
+        unsupported: true,
+        url: typeof it === 'string' ? it : (it?.url || ''),
+        mime: '',
+        name: '',
+      }));
+      this.log.info(`本轮带图 ${marked.length} 张（Z.AI 纯文本模型不支持看图，仅提示模型别装看见）`);
+      return marked;
+    }
     for (const item of items) {
       const url = typeof item === 'string' ? item : item.url;
       const thumb = typeof item === 'string' ? '' : item.thumb;
@@ -2315,6 +2443,17 @@ export class Session {
             ] || 'image/png');
           out.push({ buffer: buf, mime: imgMime, name, url: used });
           this.log.info(`图片已备好（千问国内版内联）: ${name}（${(buf.length / 1024).toFixed(0)}KB, ${shorten(used)}）`);
+          continue;
+        }
+        if (this.backend?.provider === 'hy4') {
+          // Hy4-flash 支持视觉：直接把原始字节交给 Hy4Backend，由它内联成 OpenAI image_url（data URL）
+          const imgMime = baseMime.startsWith('image/')
+            ? baseMime
+            : ({ png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', bmp: 'image/bmp' }[
+              (name.match(/\.([a-z0-9]+)$/i) || [])[1]?.toLowerCase() || ''
+            ] || 'image/png');
+          out.push({ buffer: buf, mime: imgMime, name, url: used });
+          this.log.info(`图片已备好（Hy4 视觉内联）: ${name}（${(buf.length / 1024).toFixed(0)}KB, ${shorten(used)}）`);
           continue;
         }
         const up = await this.bot.client.uploadFile(buf, name);

@@ -1,5 +1,5 @@
 export { XCAIBot, Session, splitByToolMarker } from './bot.js';
-export { createBackend, GLMBackend } from './ai.js';
+export { createBackend, GLMBackend, OpenAICompatBackend, ZaiBackend, Hy4Backend } from './ai.js';
 export { createToolRunner, formatToolDefinitions } from './tools.js';
 export { DemoDriver } from './drivers.js';
 export { KukeDriver } from './kuke.js';

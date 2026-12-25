@@ -29,7 +29,7 @@ function loadDotEnv() {
     // 单测环境（node --test）不把真实同步/云凭证/千问 token 注入进程：
     // 否则测试里的 bot.attachDriver 会真跟 GitHub Gist 双向同步，把用例数据写进线上 state。
     if (process.env.NODE_TEST_CONTEXT
-      && /^(XCAI_STATE_GH_|XCAI_STATE_SYNC_URL$|XCAI_STATE_SYNC_TOKEN$|XCAI_STATE_SYNC_INTERVAL_MS$|XCAI_QIANWEN_COOKIE$|XCAI_QIANWEN_XSRF_TOKEN$|XCAI_QIANWEN_USER_ID$|XCAI_QIANWEN_DEVICE_ID$|XCAI_QIANWEN_SESSION_FILE$|XCAI_YUANBAO_COOKIE$|XCAI_YUANBAO_HEADERS$|XCAI_YUANBAO_SESSION_FILE$|XCAI_FALLBACK_PROVIDER$|XCAI_MAIN_PROVIDER$)/.test(key)) {
+      && /^(XCAI_STATE_GH_|XCAI_STATE_SYNC_URL$|XCAI_STATE_SYNC_TOKEN$|XCAI_STATE_SYNC_INTERVAL_MS$|XCAI_QIANWEN_COOKIE$|XCAI_QIANWEN_XSRF_TOKEN$|XCAI_QIANWEN_USER_ID$|XCAI_QIANWEN_DEVICE_ID$|XCAI_QIANWEN_SESSION_FILE$|XCAI_YUANBAO_COOKIE$|XCAI_YUANBAO_HEADERS$|XCAI_YUANBAO_SESSION_FILE$|XCAI_FALLBACK_PROVIDER$|XCAI_MAIN_PROVIDER$|ZAI_API_KEY$|XCAI_ZAI_|HY4_API_KEY$|XCAI_HY4_)/.test(key)) {
       continue;
     }
     let value = line.slice(eq + 1).trim();
@@ -52,9 +52,21 @@ const defaults = {
   chatglmRefreshToken: process.env.CHATGLM_REFRESH_TOKEN || '',
   chatglmCookieString: process.env.CHATGLM_COOKIE_STRING || '',
   model: process.env.XCAI_MODEL || 'glm-5.4',
-  // 主模型提供方：'chatglm'（GLM 网页协议）| 'qianwen-web'（千问国内版）| 'yuanbao-web'（元宝 DeepSeek 思考）
+  // 主模型提供方：'chatglm'（GLM 网页协议）| 'qianwen-web'（千问国内版）| 'yuanbao-web'（元宝 DeepSeek 思考）| 'zai'（Z.AI 开放平台 API）| 'hy4'（AMD GPU Cloud Hy4-flash）
   mainProvider: process.env.XCAI_MAIN_PROVIDER || 'chatglm',
   thinking: process.env.XCAI_THINKING || 'deep',   // fast | deep | max
+  // Z.AI 开放平台（OpenAI 兼容 API）：GLM-4.7-Flash 免费模型，可作主模型（控制台手动选择）或降级通道。
+  // key 在 https://z.ai/manage-apikey/apikey-list 创建；base 默认 https://api.z.ai/api/paas/v4
+  zaiApiKey: process.env.ZAI_API_KEY || process.env.XCAI_ZAI_API_KEY || '',
+  zaiBase: process.env.XCAI_ZAI_BASE || 'https://api.z.ai/api/paas/v4',
+  zaiModel: process.env.XCAI_ZAI_MODEL || 'glm-4.7-flash',
+  zaiTimeout: Number(process.env.XCAI_ZAI_TIMEOUT || 60000),
+  // AMD GPU Cloud（OpenAI 兼容 API）：Hy4-flash（支持视觉/工具/思考），可作主模型（控制台手动选择）或降级通道。
+  // key 在 https://developer.amd.com.cn 创建；base 默认 https://developer.amd.com.cn/radeon/api/v1
+  hy4ApiKey: process.env.HY4_API_KEY || process.env.XCAI_HY4_API_KEY || '',
+  hy4Base: process.env.XCAI_HY4_BASE || 'https://developer.amd.com.cn/radeon/api/v1',
+  hy4Model: process.env.XCAI_HY4_MODEL || 'Hy4-flash',
+  hy4Timeout: Number(process.env.XCAI_HY4_TIMEOUT || 60000),
   historyLimit: 50,          // 仅首轮注入的历史条数（之后由 GLM 会话维护）
   historyChars: 2500,        // 首轮历史的总字符上限，避免几百条刷屏把提示词冲淡
   maxToolRounds: 8,
@@ -235,6 +247,16 @@ export function loadConfig(overrides = {}) {
     XCAI_FALLBACK_MODELS: 'fallbackModels',
     XCAI_FALLBACK_TIMEOUT: 'fallbackTimeout',
     XCAI_FALLBACK_PROVIDER: 'fallbackProvider',
+    ZAI_API_KEY: 'zaiApiKey',
+    XCAI_ZAI_API_KEY: 'zaiApiKey',
+    XCAI_ZAI_BASE: 'zaiBase',
+    XCAI_ZAI_MODEL: 'zaiModel',
+    XCAI_ZAI_TIMEOUT: 'zaiTimeout',
+    HY4_API_KEY: 'hy4ApiKey',
+    XCAI_HY4_API_KEY: 'hy4ApiKey',
+    XCAI_HY4_BASE: 'hy4Base',
+    XCAI_HY4_MODEL: 'hy4Model',
+    XCAI_HY4_TIMEOUT: 'hy4Timeout',
     XCAI_QIANWEN_BASE: 'qianwenBase',
     XCAI_QIANWEN_MODEL: 'qianwenModel',
     XCAI_QIANWEN_GROUP_ID: 'qianwenGroupId',
@@ -340,7 +362,7 @@ export function loadConfig(overrides = {}) {
   }
 
   // 环境变量都是字符串，这里统一把数值/布尔字段转成正确类型
-  for (const key of ['historyLimit', 'historyChars', 'maxToolRounds', 'echoLimit', 'echoWindowMs', 'guardCooldownMs', 'batchMs', 'rateLimitCooldownMs', 'rateLimitMaxCooldownMs', 'kukeMaxReconnectAttempts', 'kukeReconnectMaxDelayMs', 'kukeProbeIntervalMs', 'multiMsgDelayMs', 'consolePort', 'stateSyncIntervalMs', 'fallbackTimeout', 'qianwenTimeout', 'yuanbaoTimeout']) {
+  for (const key of ['historyLimit', 'historyChars', 'maxToolRounds', 'echoLimit', 'echoWindowMs', 'guardCooldownMs', 'batchMs', 'rateLimitCooldownMs', 'rateLimitMaxCooldownMs', 'kukeMaxReconnectAttempts', 'kukeReconnectMaxDelayMs', 'kukeProbeIntervalMs', 'multiMsgDelayMs', 'consolePort', 'stateSyncIntervalMs', 'fallbackTimeout', 'qianwenTimeout', 'yuanbaoTimeout', 'zaiTimeout', 'hy4Timeout']) {
     if (merged[key] !== undefined) {
       const n = Number(merged[key]);
       if (Number.isFinite(n)) merged[key] = n;

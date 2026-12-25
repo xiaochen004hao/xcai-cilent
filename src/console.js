@@ -140,6 +140,12 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
         qianwenGroupId: c.qianwenGroupId || '',
         yuanbaoChatModelId: c.yuanbaoChatModelId || 'deep_seek',
         yuanbaoReady: Boolean(bot.yuanbaoReady),
+        zaiModel: c.zaiModel || 'glm-4.7-flash',
+        zaiBase: c.zaiBase || 'https://api.z.ai/api/paas/v4',
+        zaiReady: Boolean(bot.zaiReady),
+        hy4Model: c.hy4Model || 'Hy4-flash',
+        hy4Base: c.hy4Base || 'https://developer.amd.com.cn/radeon/api/v1',
+        hy4Ready: Boolean(bot.hy4Ready),
         runtimeConfigFile: path.join(path.dirname(c.stateFile || ''), 'runtime.json'),
       },
     };
@@ -153,15 +159,38 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
     return [...ids].map(String).sort((a, b) => (Number(a) || 0) - (Number(b) || 0) || a.localeCompare(b));
   }
 
+  /** 「平台|模型」槽位列表（来自 state.platformSessions，给控制台展示每个模型各自的会话/对话历史） */
+  function platformSlots(id) {
+    const saved = bot.state?.sessions?.[id] || {};
+    const ps = saved.platformSessions && typeof saved.platformSessions === 'object' ? saved.platformSessions : {};
+    const out = {};
+    for (const [key, slot] of Object.entries(ps)) {
+      if (!slot || typeof slot !== 'object') continue;
+      out[key] = {
+        provider: slot.provider || key.split('|')[0] || '',
+        model: slot.model || key.split('|')[1] || '',
+        sessionId: slot.sessionId || '',
+        parentReqId: slot.parentReqId || '',
+        conversationId: slot.conversationId || '',
+        dialogCount: Array.isArray(slot.dialog) ? slot.dialog.length : 0,
+        updatedAt: slot.updatedAt || '',
+      };
+    }
+    return out;
+  }
+
   function sessionSummary(id) {
     const s = bot.sessions.get(id);
     const saved = bot.state?.sessions?.[id] || {};
     const gs = bot.getGroupSettings?.(id) || { enabled: true, provider: 'auto', model: '', thinking: '' };
     const eff = bot.resolveGroupConfig?.(id) || {};
     const activeProv = s?.backend?.provider || saved.aiProvider || eff.provider || bot.mainProvider || 'chatglm';
-    const activeModel = (activeProv === 'qianwen-web' || activeProv === 'yuanbao-web')
+    const activeModel = (activeProv === 'qianwen-web' || activeProv === 'yuanbao-web' || activeProv === 'zai' || activeProv === 'hy4')
       ? (s?.backend?.model || eff.model || bot.config.model || '')
       : (s?.backend?.config?.model || eff.model || bot.config.model || '');
+    const liveDialog = typeof s?.backend?.exportDialog === 'function' ? s.backend.exportDialog().length : 0;
+    const slots = platformSlots(id);
+    const activeKey = `${activeProv}|${activeModel}`;
     return {
       id,
       loaded: Boolean(s),
@@ -169,15 +198,24 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
       paused: Boolean(s?.paused),
       processing: Boolean(s?.processing),
       pending: s?.pending?.length || 0,
+      pendingItems: (s?.pending || []).slice(-20).map((p) => ({
+        sender: p.sender_display_name || p.sender?.nickname || '?',
+        content: preview(humanizeMessageContent(p), 200),
+        echo: Boolean(p._echo),
+        system: Boolean(p._systemEvent),
+      })),
       thinking: eff.thinking || s?.thinkingLevel?.() || gs.thinking || saved.thinking || bot.config.thinking || '',
       role: bot._roles?.get(id) || 'unknown',
       provider: activeProv,
-      providerLabel: activeProv === 'qianwen-web' ? '千问' : activeProv === 'yuanbao-web' ? '元宝' : 'GLM',
+      providerLabel: activeProv === 'qianwen-web' ? '千问' : activeProv === 'yuanbao-web' ? '元宝' : activeProv === 'zai' ? 'Z.AI' : activeProv === 'hy4' ? 'Hy4' : 'GLM',
       model: activeModel,
-      conversationId: s?.backend?.conversationId
-        || (activeProv === 'qianwen-web' ? saved.qianwenSessionId
-          : activeProv === 'yuanbao-web' ? saved.yuanbaoConversationId : saved.glmConversationId) || '',
+      conversationId: (activeProv === 'zai' || activeProv === 'hy4') ? ''
+        : (s?.backend?.conversationId
+          || (activeProv === 'qianwen-web' ? saved.qianwenSessionId
+            : activeProv === 'yuanbao-web' ? saved.yuanbaoConversationId : saved.glmConversationId) || ''),
       glmId: s?.backend?.conversationId || saved.glmConversationId || saved.qianwenSessionId || saved.yuanbaoConversationId || '',
+      dialogCount: liveDialog || (slots[activeKey]?.dialogCount ?? 0),
+      platformSlots: slots,
       settings: { enabled: gs.enabled, provider: gs.provider, model: gs.model, thinking: gs.thinking },
       effective: { provider: eff.provider || activeProv, model: eff.model || activeModel, thinking: eff.thinking || '' },
       rateLimitedUntil: s?._rateLimitedUntil || 0,
@@ -194,11 +232,23 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
       ? `千问 ${qianwenModelLabel(c.qianwenModel)}`
       : bot.mainProvider === 'yuanbao-web'
         ? '元宝 DeepSeek思考'
-        : `GLM ${c.model}`;
+        : bot.mainProvider === 'zai'
+          ? `Z.AI ${c.zaiModel || 'glm-4.7-flash'}`
+          : bot.mainProvider === 'hy4'
+            ? `Hy4 ${c.hy4Model || 'Hy4-flash'}`
+            : `GLM ${c.model}`;
     const list = [
       { key: 'auto|', provider: 'auto', model: '', label: `跟随全局（${cMain}）` },
       { key: 'qianwen-web|tongyi-qwen38-flash-model', provider: 'qianwen-web', model: 'tongyi-qwen38-flash-model', label: '千问 · Qwen3.8-Flash' },
     ];
+    if (bot.zaiReady) {
+      const zm = c.zaiModel || 'glm-4.7-flash';
+      list.push({ key: `zai|${zm}`, provider: 'zai', model: zm, label: `Z.AI · ${zm}（免费）` });
+    }
+    if (bot.hy4Ready) {
+      const hm = c.hy4Model || 'Hy4-flash';
+      list.push({ key: `hy4|${hm}`, provider: 'hy4', model: hm, label: `AMD · ${hm}` });
+    }
     if (bot.yuanbaoReady) {
       list.push({ key: `yuanbao-web|${c.yuanbaoChatModelId || 'deep_seek'}`, provider: 'yuanbao-web', model: c.yuanbaoChatModelId || 'deep_seek', label: '元宝 · DeepSeek思考' });
     }
@@ -224,9 +274,11 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
         authDead: Boolean(d?._authDead),
       },
       provider: bot.mainProvider || 'chatglm',
-      providerLabel: bot.mainProvider === 'qianwen-web' ? '千问国内版' : bot.mainProvider === 'yuanbao-web' ? '腾讯元宝' : 'GLM',
+      providerLabel: bot.mainProvider === 'qianwen-web' ? '千问国内版' : bot.mainProvider === 'yuanbao-web' ? '腾讯元宝' : bot.mainProvider === 'zai' ? 'Z.AI 开放平台' : bot.mainProvider === 'hy4' ? 'AMD GPU Cloud' : 'GLM',
       model: bot.mainProvider === 'qianwen-web' ? qianwenModelLabel(bot.config.qianwenModel)
-        : bot.mainProvider === 'yuanbao-web' ? 'DeepSeek 思考模式' : bot.config.model,
+        : bot.mainProvider === 'yuanbao-web' ? 'DeepSeek 思考模式'
+          : bot.mainProvider === 'zai' ? (bot.config.zaiModel || 'glm-4.7-flash')
+            : bot.mainProvider === 'hy4' ? (bot.config.hy4Model || 'Hy4-flash') : bot.config.model,
       thinking: bot.config.thinking,
       fallback: bot.fallback
         ? {
@@ -418,10 +470,45 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
     }
 
     // ---- 会话操作 ----
-    const m = pathname.match(/^\/api\/sessions\/([^/]+)\/(messages|send|inject|pause|reset|unlimit|thinking|settings)$/);
+    const m = pathname.match(/^\/api\/sessions\/([^/]+)\/(messages|info|send|inject|pause|reset|unlimit|thinking|settings)$/);
     if (m) {
       const cid = decodeURIComponent(m[1]);
       const action = m[2];
+
+      if (action === 'info' && method === 'GET') {
+        // 群资料 + 成员列表：给控制台仿 KukeChat 的右侧「群公告 / 群成员」面板用
+        let context = null;
+        let members = [];
+        let title = '';
+        try { context = await bot.driver?.getConversationContext?.(cid) ?? null; } catch { /* 忽略 */ }
+        try { title = context?.title || (await bot.driver?.getGroupTitle?.(cid)) || ''; } catch { /* 忽略 */ }
+        try { members = (await bot.driver?.getMembers?.(cid)) || []; } catch { /* 忽略 */ }
+        const meId = bot.driver?.botUserId;
+        const norm = (Array.isArray(members) ? members : []).map((x) => {
+          const u = x.user || x;
+          const uid = u.id ?? u.user_id ?? x.user_id ?? x.id ?? null;
+          return {
+            id: uid,
+            nickname: u.nickname || u.display_name || u.username || `用户${uid ?? '?'}`,
+            username: u.username || '',
+            role: String(x.role || x.role_code || '').toLowerCase(),
+            title: x.title || x.sender_title || '',
+            level: x.level ?? x.sender_level ?? null,
+            isBot: Boolean(x.is_bot || u.is_bot || (meId != null && Number(uid) === Number(meId))),
+            isMe: meId != null && Number(uid) === Number(meId),
+            online: u.online ?? null,
+            avatar: u.avatar_url || u.avatar || '',
+          };
+        });
+        return sendJson(res, 200, {
+          ok: true,
+          id: cid,
+          title: title || '',
+          context: context || {},
+          members: norm,
+          memberCount: norm.length || context?.memberCount || 0,
+        });
+      }
 
       if (action === 'messages' && method === 'GET') {
         const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit') || 40)));
@@ -438,8 +525,14 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
           sender_id: x.sender_id ?? x.sender?.id ?? null,
           isMe: myId != null && Number(x.sender_id) === Number(myId),
           content: x._systemEvent ? String(x.content || '') : humanizeMessageContent(x),
+          raw: x.type === 'image' ? String(x.content || '') : undefined,
           type: x.type || 'text',
           created_at: x.created_at || '',
+          sender_title: x.sender_title || '',
+          sender_level: x.sender_level ?? null,
+          reactions: Array.isArray(x.reactions) ? x.reactions.map((r) => ({ emoji: r.emoji || r.reaction || r.name || '?', count: r.count ?? (Array.isArray(r.users) ? r.users.length : 1) })) : [],
+          featured: Boolean(x.featured),
+          recalled: Boolean(x.recalled_at),
         }));
         const s = bot.sessions.get(cid);
         return sendJson(res, 200, {
@@ -490,18 +583,49 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
       }
 
       if (action === 'inject') {
+        const kind = String(body?.kind || 'message').toLowerCase();
+        if (kind !== 'message') {
+          // 模拟系统事件：戳一戳 / 群友进群 / 按钮交互（走真实事件链路，验证模型对系统事件的反应）
+          const name = String(body?.name || '测试群友').slice(0, 30);
+          let evType = 'message.created';
+          let ev = null;
+          if (kind === 'poke' || kind === 'nudge') {
+            evType = 'message.poke';
+            ev = {
+              conversation_id: cid, sender_id: 999999, sender_display_name: name,
+              content: `${name} 戳了戳 ${bot.config.name}`, type: 'poke', target_id: bot.driver?.botUserId ?? null,
+              created_at: new Date().toISOString(), metadata: {},
+            };
+          } else if (kind === 'joined') {
+            evType = 'group.member.joined';
+            ev = { conversation_id: cid, user_id: 999999, nickname: name };
+          } else if (kind === 'interaction') {
+            evType = 'message.interaction';
+            ev = {
+              conversation_id: cid, user_id: 999999, user_name: name,
+              label: String(body?.label || '按钮').slice(0, 40), value: String(body?.value || '').slice(0, 120),
+              action: 'input', message_id: Date.now(),
+            };
+          } else {
+            return sendJson(res, 400, { ok: false, error: 'kind 只能是 message / poke / joined / interaction' });
+          }
+          log('info', `控制台注入模拟事件 ${evType} · 群${cid} · ${name}`);
+          Promise.resolve(bot.handleEvent(evType, ev)).catch((e) => log('warn', `注入事件处理失败: ${e.message}`));
+          return sendJson(res, 200, { ok: true });
+        }
         const content = String(body?.content ?? '').trim();
         if (!content) return sendJson(res, 400, { ok: false, error: '内容为空' });
         const name = String(body?.name || '测试群友').slice(0, 30);
+        const now = new Date();
         const event = {
-          id: `sim-${Date.now()}`,
+          id: body?.id ?? `sim-${now.getTime()}`,
           conversation_id: cid,
           sender_id: 999999,
           sender_display_name: name,
           sender: { nickname: name, is_bot: false },
           content,
-          type: 'text',
-          created_at: new Date().toISOString(),
+          type: body?.type || 'text',
+          created_at: now.toISOString(),
         };
         log('info', `控制台注入模拟消息 · 群${cid} · ${name}：${preview(content, 80)}`);
         // 异步触发，不等 AI 回复（避免 HTTP 长时间挂起）

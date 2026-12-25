@@ -102,10 +102,14 @@ node src/cli.js --demo "小明：@XCAI 你好"          # 一句话
 | `XCAI_GUARD_COOLDOWN_MS` | 否 | 安全拦截兜底的冷却时间，默认 30000ms（0=不冷却） |
 | `XCAI_GUARD_REWRITE` | 否 | 是否先让模型自己重说一遍（默认 true；`false` 直接用兜底话术） |
 | `XCAI_PERSIST_CREDENTIALS` | 否 | 是否保存轮换后的 refresh_token，**默认 true**（见下方「凭证轮换」） |
-| `XCAI_FALLBACK_BASE` / `XCAI_FALLBACK_KEY` / `XCAI_FALLBACK_MODELS` | 否 | 主对话限流降级的**任意 OpenAI 兼容服务商**（裸 Bearer）。实测两家：DeepSeek（`https://api.deepseek.com` + `deepseek-chat`，key 在 platform.deepseek.com，充值制约 1-2 元/百万 token）；豆包/火山方舟（`https://ark.cn-beijing.volces.com/api/v3` + 接入点 `ep-xxxx`，有免费额度）。配了以后主对话撞 429/10061 自动降级顶一轮，群里无感知；不配则走冷却等待 |
+| `XCAI_FALLBACK_BASE` / `XCAI_FALLBACK_KEY` / `XCAI_FALLBACK_MODELS` | 否 | 主对话限流降级的**任意 OpenAI 兼容服务商**（裸 Bearer）。实测：Z.AI 开放平台（`https://api.z.ai/api/paas/v4` + `glm-4.7-flash` 免费模型）、DeepSeek（`https://api.deepseek.com` + `deepseek-chat`）、豆包/火山方舟（`https://ark.cn-beijing.volces.com/api/v3` + `ep-xxxx`）。配了以后主对话撞 429/10061 自动降级顶一轮，群里无感知；不配则走冷却等待 |
+| `ZAI_API_KEY` / `XCAI_ZAI_BASE` / `XCAI_ZAI_MODEL` | 否 | **Z.AI 开放平台（GLM-4.7-Flash 免费模型）**：key 在 z.ai 创建（也认 `XCAI_ZAI_API_KEY`），base 默认 `https://api.z.ai/api/paas/v4`，模型默认 `glm-4.7-flash`。配了自动作为降级通道（主模型限流时顶上）；也可在控制台手动为某群选择「Z.AI · glm-4.7-flash（免费）」，或设 `XCAI_MAIN_PROVIDER=zai` 当全局主模型 |
+| `XCAI_ZAI_TIMEOUT` | 否 | Z.AI 请求超时毫秒，默认 60000 |
+| `HY4_API_KEY` / `XCAI_HY4_BASE` / `XCAI_HY4_MODEL` | 否 | **AMD GPU Cloud（Hy4-flash）**：key 在 developer.amd.com.cn 创建（也认 `XCAI_HY4_API_KEY`），base 默认 `https://developer.amd.com.cn/radeon/api/v1`，模型默认 `Hy4-flash`（支持视觉/思考）。配了自动作为降级通道；也可在控制台手动为某群选择「AMD · Hy4-flash」，或设 `XCAI_MAIN_PROVIDER=hy4` 当全局主模型 |
+| `XCAI_HY4_TIMEOUT` | 否 | Hy4 请求超时毫秒，默认 60000 |
 | `XCAI_FALLBACK_TIMEOUT` | 否 | 降级请求超时毫秒，默认 20000 |
-| `XCAI_FALLBACK_PROVIDER` | 否 | 备用通道顺序：留空=自动（OpenAI 兼容优先 → 千问国内版 → 元宝）；可填 `openai` / `qianwen-web` / `yuanbao-web` 及逗号组合；主模型是某家时自动跳过该家 |
-| `XCAI_MAIN_PROVIDER` | 否 | **主模型提供方**：`chatglm`（默认，GLM-5.4 网页协议）、`qianwen-web`（千问国内版，`npm run qianwen:login`）、`yuanbao-web`（腾讯元宝 DeepSeek 思考模式，`npm run yuanbao:login`）；改完重启生效 |
+| `XCAI_FALLBACK_PROVIDER` | 否 | 备用通道顺序：留空=自动（OpenAI 兼容 → Z.AI → Hy4 → 千问国内版 → 元宝）；可填 `openai` / `zai` / `hy4` / `qianwen-web` / `yuanbao-web` 及逗号组合；主模型是某家时自动跳过该家 |
+| `XCAI_MAIN_PROVIDER` | 否 | **主模型提供方**：`chatglm`（默认，GLM-5.4 网页协议）、`qianwen-web`（千问国内版，`npm run qianwen:login`）、`yuanbao-web`（腾讯元宝 DeepSeek 思考模式，`npm run yuanbao:login`）、`zai`（Z.AI 开放平台 API，GLM-4.7-Flash 免费模型，需 `ZAI_API_KEY`）、`hy4`（AMD GPU Cloud，Hy4-flash，需 `HY4_API_KEY`）；改完重启生效 |
 | `XCAI_YUANBAO_*` | 否 | 元宝凭证与模型：`XCAI_YUANBAO_SESSION_FILE`（默认 `.state/yuanbao-session.json`，启动自动加载）、`XCAI_YUANBAO_COOKIE`、`XCAI_YUANBAO_HEADERS`（签名头 JSON）、`XCAI_YUANBAO_CHAT_MODEL_ID`（默认 `deep_seek`，只要思考模式）、`XCAI_YUANBAO_AGENT_ID` / `PROJECT_ID` / `BASE` / `TIMEOUT` |
 | `XCAI_CONSOLE_PORT` | 否 | 本地运行期控制台端口（默认 0=关闭；`.env` 里已设 7788，`XCAI_CONSOLE=1` 也可开启） |
 | `XCAI_CONSOLE_HOST` | 否 | 控制台监听地址，默认 `127.0.0.1`；要让云端同步连进来才设 `0.0.0.0`（配合隧道/反代） |
@@ -154,7 +158,7 @@ node tools/probe-context.mjs       # 验证多轮上下文是否真的续接（6
 
 ### 千问国内版网页代理（qianwen-web：Qwen3.8-Flash，对话自动建在 XCAI 分组）
 
-`www.qianwen.com` 的聊天接口在 `chat2.qianwen.com`，用 **SSO Cookie（`tongyi_sso_ticket`，约 10 个月）+ XSRF** 鉴权。实测从 Node 直接请求就能通，通常**不需要浏览器票据/滑块**；只要 Cookie 未失效，部署在 Render 这类无浏览器环境也可用。高频/异常请求仍可能触发阿里云风控（返回 `FAIL_SYS_USER_VALIDATE / RGV587`），此时自动降级到 `glm-4-flash`，稍后自动恢复；持续被拦时在浏览器打开 www.qianwen.com 过一次验证后重跑 `npm run qianwen:login`。
+`www.qianwen.com` 的聊天接口在 `chat2.qianwen.com`，用 **SSO Cookie（`tongyi_sso_ticket`，约 10 个月）+ XSRF** 鉴权。实测从 Node 直接请求就能通，通常**不需要浏览器票据/滑块**；只要 Cookie 未失效，部署在 Render 这类无浏览器环境也可用。高频/异常请求仍可能触发阿里云风控（返回 `FAIL_SYS_USER_VALIDATE / RGV587`），此时自动降级到 Z.AI 的 `glm-4.7-flash`（免费模型，需配 `ZAI_API_KEY`）或其它备用通道，稍后自动恢复；持续被拦时在浏览器打开 www.qianwen.com 过一次验证后重跑 `npm run qianwen:login`。
 
 1. Edge 登录 `https://www.qianwen.com` → 打开 `edge://inspect/#remote-debugging` 开启「允许远程调试」并保持该标签页 → 运行 `npm run qianwen:login`，导出 `.state/qianwen-session.json`（cookie / xsrfToken / userId / deviceId，权限 600，启动自动加载）；也可手动填 `XCAI_QIANWEN_COOKIE`、`XCAI_QIANWEN_XSRF_TOKEN`、`XCAI_QIANWEN_USER_ID`、`XCAI_QIANWEN_DEVICE_ID`（`XCAI_QIANWEN_SESSION_FILE` 可改路径）。
 2. `.env` 写 `XCAI_MAIN_PROVIDER=qianwen-web` 重启即当主模型；当备用写 `XCAI_FALLBACK_PROVIDER=qianwen-web`；`XCAI_QIANWEN_MODEL` 默认 `tongyi-qwen38-flash-model`（Qwen3.8-Flash，快速模式 `chat_mode=quick`）；新建的千问会话统一放在 `XCAI_QIANWEN_GROUP_ID` 指定的分组（默认就是已建好的「XCAI」分组）。
@@ -163,6 +167,24 @@ node tools/probe-context.mjs       # 验证多轮上下文是否真的续接（6
    - **千问搜图/图片瀑布流**：回答正文里的 `[(image_waterfall_N)]` 占位符会在 `expandQianwenMedia` 中替换成标准 Markdown 图片 `![标题](url)`（URL 来自同条 SSE `meta_data.multi_load[].content.list[].image_url`），由 bot 出站流程下载→上传 Kuke 后发真图；无对应卡片的占位符直接剔除，不会把原始占位符发到群里。
 4. 与 GLM 设置兼容：`XCAI_THINKING`（fast/deep/max，每群独立、模型可用 :[>thinking 调整）、`XCAI_MAIN_PROVIDER` 在 chatglm / qianwen-web 之间切换（自动新建会话并回填历史）、`XCAI_FALLBACK_*` 降级通道都照常生效；控制台会按当前主模型显示「千问国内版 · 模型 Qwen3.8-Flash」或「GLM」。
 5. Cookie 失效（401/403 等）时：浏览器重新登录后重跑 `npm run qianwen:login` 即可，**不需要每 30 分钟刷新**；注意不要把导出的 Cookie 提交到 git（`.state/` 已在 .gitignore）。
+
+### Z.AI 开放平台（zai：GLM-4.7-Flash 免费模型，OpenAI 兼容 API）
+
+Z.AI 提供完全免费的 **GLM-4.7-Flash**（纯文本、200K 上下文；接口 `https://api.z.ai/api/paas/v4/chat/completions`，裸 Bearer 鉴权）。
+
+1. 在 [Z.AI API Keys](https://z.ai/manage-apikey/apikey-list) 创建 API Key，写入 `.env` 的 `ZAI_API_KEY`（也认 `XCAI_ZAI_API_KEY`）；模型默认 `glm-4.7-flash`（`XCAI_ZAI_MODEL` 可改），接口地址默认 `https://api.z.ai/api/paas/v4`（`XCAI_ZAI_BASE` 可改）。
+2. **降级通道（默认行为）**：配了 `ZAI_API_KEY` 后自动进入备用链——主模型限流/异常时无缝改用 GLM-4.7-Flash 顶一轮（优先级：OpenAI 兼容 → Z.AI → 千问国内版 → 元宝；也可用 `XCAI_FALLBACK_PROVIDER=zai` 指定）。GLM-4.7 默认强制思考，降级请求（非流式）会自动带 `thinking: {type: "disabled"}` 直接拿正文，更快。
+3. **手动选择**：控制台「会话 → 每群设置 → 模型」下拉可选「**Z.AI · glm-4.7-flash（免费）**」，只影响该群并落盘 `state.groupSettings`；也可把 `.env` 的 `XCAI_MAIN_PROVIDER` 改成 `zai` 当全局主模型，或 `PATCH /api/sessions/:id/settings` 传 `{provider:"zai", model:"glm-4.7-flash"}`。
+4. **行为说明**：接口无状态，上下文由进程内对话历史维护（重启后首轮自动注入最近群聊记录续上，清空会话记忆即重置）；思考档位 `fast` 关闭思考（`thinking.type=disabled`），`deep`/`max` 开启（`enabled`），模型可通过 `:[>thinking` 调整；GLM-4.7-Flash 是纯文本模型，群友发图时只提示模型「看不了图」、不上传图片；自带工具循环（`:[>` 协议）、`<msg/>` 拆泡、回声续发、`<now/>` 等框架特性照常生效。
+
+### AMD GPU Cloud（hy4：Hy4-flash，支持视觉/思考，OpenAI 兼容 API）
+
+AMD GPU Cloud 提供 **Hy4-flash**（输入文本/图片，输出文本；工具/思考参数齐全；接口 `https://developer.amd.com.cn/radeon/api/v1/chat/completions`，裸 Bearer 鉴权；实测 `reasoning_effort` 支持 `none/minimal/low/medium/high/xhigh/max`，`thinking:{type:"disabled"}` 或 `reasoning_effort:"none"` 可关闭思考直接出正文）。
+
+1. 在 [developer.amd.com.cn](https://developer.amd.com.cn) 创建 API Key，写入 `.env` 的 `HY4_API_KEY`（也认 `XCAI_HY4_API_KEY`）；模型默认 `Hy4-flash`（`XCAI_HY4_MODEL` 可改），接口地址默认 `https://developer.amd.com.cn/radeon/api/v1`（`XCAI_HY4_BASE` 可改）。
+2. **降级通道**：配了 `HY4_API_KEY` 后自动进入备用链——主模型限流/异常时改用 Hy4-flash 顶一轮（优先级：OpenAI 兼容 → Z.AI → Hy4 → 千问国内版 → 元宝；也可用 `XCAI_FALLBACK_PROVIDER=hy4` 指定）。降级请求（非流式）会自动带 `thinking: {type: "disabled"}` 直接拿正文；若开启思考但思考占满输出预算导致正文为空，会自动关闭思考重试一次。
+3. **手动选择**：控制台「会话 → 每群设置 → 模型」下拉可选「**AMD · Hy4-flash**」，只影响该群并落盘 `state.groupSettings`；也可把 `.env` 的 `XCAI_MAIN_PROVIDER` 改成 `hy4` 当全局主模型，或 `PATCH /api/sessions/:id/settings` 传 `{provider:"hy4", model:"Hy4-flash"}`。
+4. **行为说明**：接口无状态，上下文由进程内 dialog 维护，并随 state 落盘到 `platformSessions["hy4|Hy4-flash"].dialog`——切走再切回来会恢复之前的对话历史（不再新开对话）；思考档位 `fast` 关闭思考（`thinking.type=disabled`），`deep`/`max` 开启（`enabled`），模型可通过 `:[>thinking` 调整；**支持看图**：群友发图时下载原图并转成 OpenAI `image_url`（data URL）随消息附上（不落盘 base64 到历史）；自带工具循环（`:[>` 协议）、`<msg/>` 拆泡、回声续发、`<now/>` 等框架特性照常生效。
 
 ### 腾讯元宝网页代理（yuanbao-web：DeepSeek 思考模式）
 
@@ -178,7 +200,7 @@ node tools/probe-context.mjs       # 验证多轮上下文是否真的续接（6
 
 `npm start` 后浏览器打开 **http://127.0.0.1:7788**，输入 `XCAI_CONSOLE_PASSWORD`（`.env` 默认 `xcai-console-2026`，请改掉）。
 
-- **每群设置（控制台）**：会话页选中任意群后可直接改「启用模型」开关、模型（跟随全局 / 千问 Qwen3.8-Flash / 千问 Qwen-快速 / GLM-5.4）、思考强度（fast/deep/max），改动立即生效并落盘 `state.groupSettings`（清空会话记忆也不会丢；`PATCH /api/sessions/:id/settings`）。关闭「启用模型」后该群所有 AI 响应（含进群/系统事件/按钮）全部跳过。
+- **每群设置（控制台）**：会话页选中任意群后可直接改「启用模型」开关、模型（跟随全局 / 千问 Qwen3.8-Flash / Z.AI · glm-4.7-flash 免费模型 / 元宝 DeepSeek思考 / GLM-5.4）、思考强度（fast/deep/max），改动立即生效并落盘 `state.groupSettings`（清空会话记忆也不会丢；`PATCH /api/sessions/:id/settings`）。关闭「启用模型」后该群所有 AI 响应（含进群/系统事件/按钮）全部跳过。
 - **会话 / 接管**：看每个群成员角色、模型/会话、限流冷却、待处理队列；看最近消息（含系统事件/待处理）；「暂停接管」= 人工接管（消息只收不发，恢复后一起补处理）；「以机器人身份发送」直接替机器人说话（不触发 AI）；「模拟群友消息」走完整 AI 流程（本地测试不用真号）；可解除限流、清空会话记忆。
 - **配置**：热改 `echoLimit / thinking / model / batchMs / 限流退避 / 联网开关 / 备用通道` 等白名单字段，立即对运行中生效；非敏感项写入 `.state/runtime.json`，下次启动继续生效（每群已单独设置的模型/思考优先于全局默认）。
 - **实时日志**：SSE 实时看进程日志（可按级别过滤）。
