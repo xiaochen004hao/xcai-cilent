@@ -16,7 +16,8 @@ test('系统提示词：精简版不再是巨型提示词', () => {
   const prompt = loadSystemPrompt(loadConfig({ name: 'XCAI' }));
   // 2026-12-18 工具扩容（ccw/stickers/ccwsearch/square/teamup 等入清单）→ 上限 8000 → 9000
   // 2026-12-26 新增 avatar/search 统一入口与工具选型表、显式禁止原生 function-call 格式 → 上限 9600
-  assert.ok(prompt.length < 9600, `提示词过长: ${prompt.length} 字符`);
+  // 2026-12-26 晚扩展 search 类型（作品详情/星球/推荐作者/动态详情/上下文/精华/公告/排行榜 等）→ 上限 10200
+  assert.ok(prompt.length < 10200, `提示词过长: ${prompt.length} 字符`);
 });
 
 test('系统提示词：工具选型表 + 显式禁止原生 function-call 文本（DSML/tool_call/JSON）', () => {
@@ -56,5 +57,5 @@ test('配置：环境变量字符串会转成数值/布尔（chatglmNetworking �
   assert.equal(c2.thinking, 'fast', '未知思考档位回落到最低档 fast');
   const c3 = loadConfig({});
   assert.equal(c3.mainProvider, 'amd');
-  assert.equal(c3.model, 'DeepSeek-V4.1-Flash');
+  assert.equal(c3.model, 'GLM-5.3-Flash');
 });

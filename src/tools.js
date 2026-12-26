@@ -1,5 +1,5 @@
 import { runPython as pyRun } from './pyrunner.js';
-import { humanizeMessageContent } from './format.js';
+import { humanizeMessageContent, senderLevelTag } from './format.js';
 
 /**
  * 工具系统 —— 对应 Scratch 全局模块 define("ai.调用工具 %s")
@@ -36,6 +36,15 @@ async function ccwOpenPost(path, body, doFetch = fetch) {
 function stripHtml(s) {
   return String(s ?? '').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
 }
+
+/** 按上游接口长度上限截断（各接口 limit 不同：组队 search 80、用户/群/消息 100…），避免 422 */
+function clampStr(s, max) {
+  const str = String(s ?? '');
+  const n = Number(max) > 0 ? Number(max) : 0;
+  return n && str.length > n ? str.slice(0, n) : str;
+}
+
+const CCW_DETAIL_URL = (oid) => (oid ? `https://www.ccw.site/detail/${encodeURIComponent(oid)}` : undefined);
 
 function shortTime(iso, timezone = 'Asia/Shanghai') {
   if (!iso) return '';
@@ -148,7 +157,7 @@ export function createToolRunner({
    * 顺序：CCW oid → 用户ID → 本群成员里按昵称/用户名/群昵称查 → 全站用户搜索 → 本群成员搜索接口
    */
   async function resolveUser(rawArg, ctx = {}, { allowOid = false } = {}) {
-    const s = String(rawArg ?? '').trim().replace(/^[@＠]/, '').trim();
+    const s = String(rawArg ?? '').trim().replace(/^[@＠]/, '').replace(/[，,。.!！?？;；~～]+$/, '').trim();
     if (!s) return { notFound: true, query: '' };
     // 1) CCW oid（24 位十六进制）
     if (allowOid && /^[0-9a-f]{24}$/i.test(s)) {
@@ -218,6 +227,9 @@ export function createToolRunner({
         }
       }
     } catch { /* 忽略 */ }
+    // 6) 模型把整句说明粘在参数后（:[>user小明 帮我查一下）：整串查不到时退回第一个词再找一次
+    const first = s.split(/\s+/)[0];
+    if (first && first !== s) return resolveUser(first, ctx, { allowOid });
     return { notFound: true, query: s, searchErr };
   }
 
@@ -254,7 +266,7 @@ export function createToolRunner({
           putIf(o, 'username', u.username);
           putIf(o, 'title', u.profile_title);
           putIf(o, 'status', u.presence_text);
-          putIf(o, 'level', u.account_level);
+          putIf(o, '账号等级', u.account_level);
           putIf(o, 'ccwid', u.ccw_student_oid);
           if (u.is_bot) o.bot = true;
           return o;
@@ -285,7 +297,7 @@ export function createToolRunner({
         if (r.member) {
           putIf(card, '群内角色', r.member.role === 'owner' ? '群主' : r.member.role === 'admin' ? '管理员' : r.member.role === 'member' ? '成员' : r.member.role);
           putIf(card, '群内头衔', r.member.title);
-          putIf(card, '群内等级', r.member.level);
+          putIf(card, '群等级', r.member.level);
           putIf(card, '群昵称', r.member.nickname || r.member.remark);
           if (r.member.muted) card.已禁言 = true;
         }
@@ -398,20 +410,35 @@ export function createToolRunner({
   /**
    * :[>search —— 统一搜索入口（KukeChat 站内 + CCW 社区）
    * 格式：:[>search类型:关键词（冒号/空格可省略）
-   * 类型：用户 | 成员 | 群 | 消息 | 动态 | 话题 | 机器人 | 组队 | 学生 | 帖子 | 表情
-   * 不带类型：同时搜 站内用户 + 站内动态 + CCW 学生 + CCW 帖子
+   * 类型：用户 | 成员 | 群 | 消息 | 动态 | 话题 | 机器人 | 组队 | 学生 | 帖子 | 表情 | 作品 | 创作者 | 热词 | 社区
+   * 不带类型：同时搜 站内用户 + 站内动态 + CCW 学生 + CCW 帖子 + CCW 作品
    */
   tools.set('search', {
-    description: '统一搜索（KukeChat 站内 + CCW 社区）。格式 :[>search类型:关键词，类型可省略（省略时同时搜站内用户、动态和 CCW 学生/帖子）。类型：用户(站内找用户)、成员(本群找成员)、群(站内找群)、消息(本群聊天记录，可加 @用户ID 或 @昵称 按发送者过滤)、动态(动态广场帖子)、话题(动态话题)、机器人(机器人广场)、组队(GameJam 组队中心)、学生(CCW 社区用户)、帖子(CCW 社区帖子)、表情(CCW 社区表情包，返回图片直链)。例：:[>search用户小明 / :[>search成员Xiao / :[>search消息头像 @643 / :[>search动态HorseChat / :[>search群AI / :[>search学生小明 / :[>search帖子gamejam / :[>search帖子我的世界 / :[>search机器人XCAI / :[>search组队美术 / :[>search表情举双手',
+    description: '统一搜索（KukeChat 站内 + CCW 社区）。格式 :[>search类型:关键词，类型可省略（省略时同时搜站内用户、动态、CCW 学生/帖子/作品）。类型：用户、成员、群、消息、动态、话题、机器人、组队(GameJam 组队中心，留空还带当前活动/技能分布)、学生(CCW 用户)、帖子(CCW 帖子)、表情(CCW 表情包直链)、作品(CCW 作品按标题搜；留空=热门；作品作者:昵称=某作者作品；作品精选/作品潜力=CCW 榜单)、作品详情(作品号→全资料+热门评论)、创作者/大佬(CCW 创作者榜)、推荐作者(CCW 官方推荐创作者)、星球(CCW 话题圈)、热词、社区(社区速览)、动态详情(动态ID→全文+评论)、上下文(消息ID→前后文)、精华(本群精华)、公告(群公告列表)、站公告(全站官方公告)、排行榜(群活跃/等级/发言/签到)、账号等级(账号等级榜/某人账号等级，和群等级不同)、任务(群任务/待办)、收藏(本群收藏消息)、礼物、商品、签到(本群打卡)、文件(群文件)、群表情(本群表情包)、聊天记录(跨群全局搜聊天记录)。关键词只写词本身，别在参数后接解释。例：:[>search用户小明 / :[>search作品联机枪战 / :[>search作品详情6295fa855831fa49f7fa592a / :[>search动态详情1752 / :[>search上下文1637082 / :[>search排行榜发言 / :[>search社区',
     run: async (arg, ctx = {}) => {
       const raw = String(arg || '').trim();
-      if (!raw) return 'Error: 格式 :[>search类型:关键词（类型：用户/成员/群/消息/动态/话题/机器人/组队/学生/帖子/表情；不带类型则综合搜索）';
-      const tm = raw.match(/^(机器人|用户|成员|群|消息|动态|话题|组队|学生|帖子|表情)[:：\s]*([\s\S]*)$/);
-      const type = tm ? tm[1] : '综合';
+      if (!raw) return 'Error: 格式 :[>search类型:关键词（类型：用户/成员/群/消息/聊天记录/动态/话题/机器人/组队/学生/帖子/表情/作品/作品详情/创作者/推荐作者/星球/热词/社区/动态详情/上下文/精华/公告/站公告/排行榜/账号等级/任务/收藏/礼物/商品/签到/文件/群表情；不带类型则综合搜索）';
+      const tm = raw.match(/^(聊天记录|账号等级|站公告|作品评论|作品详情|推荐作者|动态详情|排行榜|创作者|大佬|机器人|作品|群表情|用户|成员|群|消息|动态|话题|组队|学生|帖子|表情|星球|热词|社区|上下文|精华|公告|任务|收藏|礼物|商品|签到|文件)[:：\s]*([\s\S]*)$/);
+      const type = tm ? (tm[1] === '大佬' ? '创作者' : tm[1]) : '综合';
       const body = (tm ? tm[2] : raw).trim();
       const doFetch = ctx._fetch || fetch;
       const safe = async (fn) => {
         try { return { ok: true, value: await fn() }; } catch (e) { return { ok: false, error: e }; }
+      };
+
+      /**
+       * 提取「纯关键词」：模型常把整句解释/括号备注粘在参数后面
+       * （实测 :[>search组队:GameJam （刚才搜到的放着）广场上还挂着… → 422 String at most 80 chars）。
+       * 规则：只取第一行 → 引号包裹取引号内 → 去掉（…）/(...) 备注 → 截到第一个空白或句读标点。
+       */
+      const cleanKeyword = (text, maxLen = 40) => {
+        let s = String(text || '').split(/\r?\n/)[0].trim();
+        if (!s) return '';
+        const q = s.match(/^[「『“"'‘]([^」』”"'’]+)[」』”"'’]/);
+        if (q) return clampStr(q[1].trim(), maxLen);
+        s = s.replace(/[（(][^）)]*[）)]/g, ' ').trim();
+        s = s.split(/[\s。！？!?；;，,、]/)[0].trim();
+        return clampStr(s.replace(/^[:：]+/, '').replace(/[.。!！?？~～]+$/, ''), maxLen);
       };
 
       const fmtUserHit = (u) => {
@@ -425,28 +452,30 @@ export function createToolRunner({
         return o;
       };
       const searchKukeUsers = async (kw, limit = 6) => {
+        const q = clampStr(kw, 100);
         try {
-          const list = await kukeGet(ctx, '/users/search', { q: kw });
+          const list = await kukeGet(ctx, '/users/search', { q });
           const arr = Array.isArray(list) ? list : (list?.items || list?.users || []);
-          if (!arr.length) return `（没有找到昵称/用户名包含「${kw}」的用户）`;
+          if (!arr.length) return `（没有找到昵称/用户名包含「${q}」的用户）`;
           return JSON.stringify(arr.slice(0, limit).map(fmtUserHit));
         } catch (e) {
           // 没有用户令牌时退化：在本群成员里按昵称/用户名/群昵称匹配
           if (ctx.conversationId == null) throw e;
           const all = await getMembers(ctx.conversationId);
-          const n = String(kw || '').toLowerCase();
+          const n = String(q || '').toLowerCase();
           const hits = (Array.isArray(all) ? all : []).filter((m) => {
             const u = m.user || {};
             return [m.nickname, m.remark, u.nickname, u.username, u.bio].some((x) => String(x || '').toLowerCase().includes(n));
           }).slice(0, limit);
-          if (!hits.length) return `（全站用户搜索不可用${explainCommunityError(e)}；本群成员里也没有匹配「${kw}」的）`;
+          if (!hits.length) return `（全站用户搜索不可用${explainCommunityError(e)}；本群成员里也没有匹配「${q}」的）`;
           return JSON.stringify(hits.map((m) => fmtUserHit(m.user || { id: m.user_id, nickname: m.nickname })));
         }
       };
       const searchKukeGroups = async (kw) => {
-        const list = await kukeGet(ctx, '/conversations/groups/search', { q: kw });
+        const q = clampStr(kw, 100);
+        const list = await kukeGet(ctx, '/conversations/groups/search', { q });
         const arr = Array.isArray(list) ? list : (list?.items || []);
-        if (!arr.length) return `（没有搜到包含「${kw}」的群）`;
+        if (!arr.length) return `（没有搜到包含「${q}」的群）`;
         return JSON.stringify(arr.slice(0, 8).map((g) => {
           const o = { 群号: g.id, 群名: g.display_title || g.title || g.name };
           putIf(o, '简介', g.description ? String(g.description).slice(0, 60) : undefined);
@@ -458,14 +487,15 @@ export function createToolRunner({
       };
       const searchMembers = async (kw) => {
         const limit = 12;
+        const q = clampStr(kw, 100);
         let arr = null;
         try {
-          const ms = await kukeGet(ctx, `/conversations/${ctx.conversationId}/members/search`, { q: kw, limit });
+          const ms = await kukeGet(ctx, `/conversations/${ctx.conversationId}/members/search`, { q, limit });
           if (Array.isArray(ms)) arr = ms;
         } catch { /* Bot API 成员表兜底 */ }
         if (!arr) {
           const all = await getMembers(ctx.conversationId);
-          const n = String(kw || '').toLowerCase();
+          const n = String(q || '').toLowerCase();
           arr = (Array.isArray(all) ? all : []).filter((m) => {
             const u = m.user || {};
             return !n || [m.nickname, m.remark, m.title, u.nickname, u.username, u.bio].some((x) => String(x || '').toLowerCase().includes(n));
@@ -482,7 +512,8 @@ export function createToolRunner({
           putIf(o, '用户名', u.username);
           putIf(o, '角色', m.role === 'owner' ? '群主' : m.role === 'admin' ? '管理员' : '成员');
           putIf(o, '头衔', m.title);
-          putIf(o, '等级', m.level);
+          putIf(o, '群等级', m.level);
+          putIf(o, '账号等级', u.account_level);
           putIf(o, 'CCW号', u.ccw_student_oid);
           putIf(o, 'CCW粉丝', u.ccw_follower_count);
           putIf(o, '简介', u.bio ? String(u.bio).slice(0, 40) : undefined);
@@ -494,7 +525,10 @@ export function createToolRunner({
       };
       const searchMessages = async (kw, extra = '') => {
         // 语法：[类别:]关键词 [@用户ID|@昵称]；没有关键词时按发送者/类别列出
-        let rest = String(kw || '').trim();
+        // 只取第一行、去括号备注、截到句末标点：模型常把整段正文粘在参数后面
+        let rest = String(kw || '').split(/\r?\n/)[0]
+          .replace(/[（(][^）)]*[）)]/g, ' ')
+          .split(/[。！？!?；;]/)[0].trim();
         let category = 'all';
         const catMap = { 图片: 'image', 图: 'image', 表情: 'sticker', 语音: 'voice', 链接: 'link', 文本: 'text' };
         const cm = rest.match(/^(图片|图|表情|语音|链接|文本)[:：\s]+([\s\S]+)$/);
@@ -511,12 +545,24 @@ export function createToolRunner({
           const got = await parseSender(lead[1]);
           if (got != null) { senderId = got; rest = lead[2].trim(); }
         } else {
-          const sm = rest.match(/\s+[@＠]([^\s]+)\s*$/);
-          if (sm) {
-            const got = await parseSender(sm[1]);
-            if (got != null) { senderId = got; rest = rest.slice(0, sm.index).trim(); }
+          const only = rest.match(/^[@＠]([^\s]+)$/);
+          if (only) {
+            const got = await parseSender(only[1]);
+            if (got != null) { senderId = got; rest = ''; }
+          } else {
+            // @发送者可以出现在末尾，也可以被后面粘上的说明文字包住（取第一个 @token 尝试解析）
+            const sm = rest.match(/\s+[@＠]([^\s，,。！？!?；;]+)/);
+            if (sm) {
+              const got = await parseSender(sm[1]);
+              if (got != null) {
+                senderId = got;
+                rest = `${rest.slice(0, sm.index)} ${rest.slice(sm.index + sm[0].length)}`.trim();
+              }
+            }
           }
         }
+        // 去掉 @ 之后剩下的说明文字：关键词只取第一个词（模型常把整句正文接在参数后面）
+        rest = clampStr(String(rest).split(/\s+/)[0] || '', 100).replace(/[，,。.!！?？~～]+$/, '');
         let senderName = '';
         if (senderId != null) {
           const hit = await fetchUserById(ctx, senderId).catch(() => null);
@@ -534,7 +580,8 @@ export function createToolRunner({
           const body = humanizeMessageContent(m).replace(/\s+/g, ' ').slice(0, 160);
           const o = { id: m.id, 时间: shortTime(m.created_at, timezone), 发送者: sender, 发送者ID: m.sender_id, 内容: body };
           putIf(o, '发送者头衔', m.sender_title);
-          putIf(o, '发送者等级', m.sender_level);
+          putIf(o, '群等级', m.sender_level);
+          putIf(o, '账号等级', m.sender?.account_level);
           return o;
         };
         try {
@@ -544,7 +591,45 @@ export function createToolRunner({
           const lines = items.map((it) => fmtHit(it.message || it));
           return JSON.stringify({ 匹配总数: data?.total ?? lines.length, 还有更多: Boolean(data?.has_more), 结果: lines }).slice(0, 3800);
         } catch (e) {
-          // 没有用户令牌时退化：翻最近 100 条消息在本地按关键词 / 发送者 / 类别过滤
+          // 没有用户令牌时退化：优先用 Bot API 拉最近 100 条消息（能拿到类型/引用/红包），
+          // 再不行才退到 ctx.getHistory 的文本行本地筛选
+          if (typeof ctx.getMessages === 'function') {
+            try {
+              const rawMsgs = await ctx.getMessages(100);
+              if (Array.isArray(rawMsgs)) {
+                const n = String(rest || '').toLowerCase();
+                const catTest = (m) => {
+                  if (category === 'all') return true;
+                  const t = String(m.type || 'text').toLowerCase();
+                  const body = String(m.content || '');
+                  if (category === 'text') return (t === 'text' || t === 'markdown') && !/<(img|sticker|audio|file)\b/i.test(body);
+                  if (category === 'sticker') return t === 'sticker' || Boolean(m.metadata?.sticker) || /<sticker\b/i.test(body);
+                  if (category === 'image') return t === 'image' || /<img\b/i.test(body);
+                  if (category === 'voice') return t === 'voice' || /<audio\b/i.test(body);
+                  if (category === 'link') return /https?:\/\//.test(body);
+                  return true;
+                };
+                const hit = rawMsgs.filter((m) => {
+                  if (!m || m.recalled_at) return false;
+                  if (senderId != null && Number(m.sender_id ?? m.sender?.id) !== Number(senderId)) return false;
+                  if (!catTest(m)) return false;
+                  if (!n) return true;
+                  return `${m.content || ''} ${m.sender_display_name || ''}`.toLowerCase().includes(n) || humanizeMessageContent(m).toLowerCase().includes(n);
+                }).slice(-15).map((m) => {
+                  const o = {
+                    id: m.id,
+                    时间: shortTime(m.created_at, timezone),
+                    发送者: m.sender_display_name || m.sender?.nickname || `用户${m.sender_id ?? '?'}`,
+                    内容: stripHtml(humanizeMessageContent(m)).slice(0, 180),
+                  };
+                  putIf(o, '群等级', m.sender_level);
+                  return o;
+                });
+                if (hit.length) return JSON.stringify({ 来源: 'Bot API 最近 100 条本地筛选', 结果: hit }).slice(0, 3600);
+                return `（消息搜索接口不可用${explainCommunityError(e)}；最近 100 条消息里也没找到匹配的）`;
+              }
+            } catch { /* 继续退到文本行 */ }
+          }
           if (typeof ctx.getHistory !== 'function') throw e;
           const lines = [];
           const seen = new Set();
@@ -574,10 +659,11 @@ export function createToolRunner({
         }
       };
       const searchPosts = async (kw) => {
+        const q = clampStr(kw, 60);
         const [hotR, latestR, topicR] = await Promise.all([
           safe(() => kukeGet(ctx, '/posts/feed', { scope: 'square', sort: 'hot', limit: 30 })),
           safe(() => kukeGet(ctx, '/posts/feed', { scope: 'square', sort: 'latest', limit: 30 })),
-          kw ? safe(() => kukeGet(ctx, '/posts/topics/search', { q: kw, limit: 5 })) : Promise.resolve({ ok: true, value: [] }),
+          q ? safe(() => kukeGet(ctx, '/posts/topics/search', { q, limit: 5 })) : Promise.resolve({ ok: true, value: [] }),
         ]);
         if (!hotR.ok && !latestR.ok && !topicR.ok) throw hotR.error || latestR.error || topicR.error;
         const seen = new Map();
@@ -590,14 +676,14 @@ export function createToolRunner({
           if (r.ok) add(r.value);
         }
         let posts = [...seen.values()];
-        if (kw) {
-          const n = kw.toLowerCase();
+        if (q) {
+          const n = q.toLowerCase();
           const topicNames = new Set(topics.map((t) => String(t.name || '').toLowerCase()));
           posts = posts.filter((p) => {
             const text = `${p.content || ''} ${p.title || ''} ${stripHtml(p.excerpt || '')} ${(p.topics || p.tags || []).map((t) => typeof t === 'string' ? t : (t.name || '')).join(' ')}`.toLowerCase();
             return text.includes(n) || (p.topics || []).some((t) => topicNames.has(String((typeof t === 'string' ? t : t.name) || t || '').toLowerCase()));
           });
-          if (!posts.length) return `（动态广场没有找到包含「${kw}」的帖子；可换关键词或去掉类型看热门：:[>search动态）`;
+          if (!posts.length) return `（动态广场没有找到包含「${q}」的帖子；可换关键词或去掉类型看热门：:[>search动态）`;
         } else {
           posts.sort((a, b) => (Number(b.like_count) || 0) - (Number(a.like_count) || 0) || (Number(b.comment_count) || 0) - (Number(a.comment_count) || 0));
         }
@@ -623,15 +709,17 @@ export function createToolRunner({
       };
       const searchTopics = async (kw) => {
         // 注意：/posts/topics/trending 的 limit 上限是 5（search 上限 8）
-        const list = kw
-          ? await kukeGet(ctx, '/posts/topics/search', { q: kw, limit: 8 })
+        const q = clampStr(kw, 40);
+        const list = q
+          ? await kukeGet(ctx, '/posts/topics/search', { q, limit: 8 })
           : await kukeGet(ctx, '/posts/topics/trending', { limit: 5 });
         const arr = Array.isArray(list) ? list : (list?.items || []);
-        if (!arr.length) return `（没有找到${kw ? `包含「${kw}」的` : ''}话题）`;
+        if (!arr.length) return `（没有找到${q ? `包含「${q}」的` : ''}话题）`;
         return JSON.stringify(arr.slice(0, 8).map((t) => ({ 话题: t.name, 帖子数: t.post_count })));
       };
       const searchBots = async (kw) => {
-        const data = await kukeGet(ctx, '/bots/square', { q: kw || undefined, limit: 6 });
+        const q = clampStr(kw, 40);
+        const data = await kukeGet(ctx, '/bots/square', { q: q || undefined, limit: 6 });
         const items = Array.isArray(data) ? data : (data?.items || []);
         const out = {};
         if (data?.stats) out.机器人广场统计 = data.stats;
@@ -644,19 +732,25 @@ export function createToolRunner({
           putIf(o, '在线', b.online);
           return o;
         });
-        if (!out.结果.length) return `（机器人广场没有找到匹配「${kw || ''}」的机器人）`;
+        if (!out.结果.length) return `（机器人广场没有找到匹配「${q || ''}」的机器人）`;
         return JSON.stringify(out).slice(0, 3600);
       };
       const searchTeamup = async (kw) => {
-        const [listR, statsR] = await Promise.all([
-          safe(() => kukeGet(ctx, '/teamup/profiles', { scope: 'square', search: kw || undefined, sort: 'hot', limit: 8 })),
-          kw ? Promise.resolve({ ok: false }) : safe(() => kukeGet(ctx, '/teamup/stats')),
+        // 组队接口 search 上限 80 字符，超了会 422；这里兜底截断
+        const q = clampStr(kw, 80);
+        const [listR, statsR, eventR, skillsR] = await Promise.all([
+          safe(() => kukeGet(ctx, '/teamup/profiles', { scope: 'square', search: q || undefined, sort: 'hot', limit: 8 })),
+          q ? Promise.resolve({ ok: false }) : safe(() => kukeGet(ctx, '/teamup/stats')),
+          q ? Promise.resolve({ ok: false }) : safe(() => kukeGet(ctx, '/teamup/event/current')),
+          q ? Promise.resolve({ ok: false }) : safe(() => kukeGet(ctx, '/teamup/skills')),
         ]);
         if (!listR.ok) throw listR.error;
         const arr = Array.isArray(listR.value) ? listR.value : (listR.value?.items || []);
-        if (!arr.length) return `（组队中心没有找到${kw ? `匹配「${kw}」的` : ''}招募）`;
+        if (!arr.length) return `（组队中心没有找到${q ? `匹配「${q}」的` : ''}招募）`;
         const out = {};
         if (statsR.ok && statsR.value) out.组队中心统计 = statsR.value;
+        if (eventR.ok && eventR.value) out.当前活动 = eventR.value;
+        if (skillsR.ok && Array.isArray(skillsR.value) && skillsR.value.length) out.技能分布 = skillsR.value.slice(0, 8);
         const skillName = (s) => (typeof s === 'string' ? s : (s?.skill || s?.name || ''));
         out.结果 = arr.slice(0, 8).map((p) => {
           const o = {
@@ -676,106 +770,782 @@ export function createToolRunner({
         return JSON.stringify(out).slice(0, 3600);
       };
       const searchCcwStudents = async (kw) => {
-        const r = await ccwOpenPost('es_student/search', { keyword: kw }, doFetch);
+        const q = clampStr(kw, 60);
+        const r = await ccwOpenPost('es_student/search', { keyword: q }, doFetch);
         const arr = Array.isArray(r?.data) ? r.data : [];
-        if (!arr.length) return `（CCW 社区没有找到学生「${kw}」）`;
+        if (!arr.length) return `（CCW 社区没有找到学生「${q}」）`;
         return JSON.stringify(arr.slice(0, 8).map((s) => {
           const o = {
             CCW号: s.oid,
-            昵称: s.name,
+            昵称: stripHtml(s.name),
             CCW主页: CCW_PROFILE_URL(s.oid),
           };
           putIf(o, '学生号', s.studentNumber);
           putIf(o, '粉丝', s.followerCount);
           putIf(o, '作品', s.creationCount);
           putIf(o, '关注', s.followingCount);
-          putIf(o, '简介', s.bio ? String(s.bio).slice(0, 50) : undefined);
+          putIf(o, '简介', s.bio ? stripHtml(s.bio).slice(0, 50) : undefined);
           putIf(o, '头像', s.avatar);
           return o;
         }));
       };
       const searchCcwPosts = async (kw) => {
-        const r = await ccwOpenPost('post/search', { keyword: kw }, doFetch);
+        const q = clampStr(kw, 60);
+        const r = await ccwOpenPost('post/search', { keyword: q }, doFetch);
         const arr = Array.isArray(r?.data) ? r.data : [];
-        if (!arr.length) return `（CCW 社区没有找到帖子「${kw}」）`;
+        if (!arr.length) return `（CCW 社区没有找到帖子「${q}」）`;
         return JSON.stringify(arr.slice(0, 6).map((p) => {
           const o = {
             CCW帖子号: p.oid || p.id,
             标题: stripHtml(p.title || p.excerpt || p.content || '').slice(0, 60),
-            作者: p.author?.name || '?',
+            作者: stripHtml(p.author?.name || '?'),
           };
           putIf(o, '作者CCW号', p.author?.oid);
           putIf(o, '摘要', stripHtml(p.excerpt || p.content || '').slice(0, 90));
           putIf(o, '赞', p.likeCount);
           putIf(o, '评论', p.commentCount);
-          putIf(o, '标签', Array.isArray(p.tags) && p.tags.length ? p.tags.join('、') : undefined);
+          putIf(o, '标签', Array.isArray(p.tags) && p.tags.length ? p.tags.map(stripHtml).filter(Boolean).join('、') : undefined);
           putIf(o, '时间', p.createdAt ? shortTime(p.createdAt, timezone) : undefined);
           return o;
         }));
       };
       const searchCcwEmojis = async (kw) => {
+        const q = clampStr(kw, 20);
         const all = await ccwOpenPost('emoji/all', {}, doFetch);
         const arr = Array.isArray(all) ? all : [];
-        const n = kw.toLowerCase();
+        const n = q.toLowerCase();
         const hit = arr.filter((e) => String(e.name || '').toLowerCase().includes(n));
-        if (!hit.length) return `（CCW 表情包里没有名字包含「${kw}」的，可换个近义词）`;
+        if (!hit.length) return `（CCW 表情包里没有名字包含「${q}」的，可换个近义词）`;
         return hit.slice(0, 12).map((e) => `${e.name}：${e.imageUrl}`).join('\n') + '\n（把图片直链交给 :[>sendSticker图片直链 就能发到群里）';
       };
 
-      const label = { 用户: '站内用户', 成员: '本群成员', 群: '站内群', 消息: '本群消息', 动态: '动态广场', 话题: '动态话题', 机器人: '机器人广场', 组队: '组队中心', 学生: 'CCW 学生', 帖子: 'CCW 帖子', 表情: 'CCW 表情包' };
+      /** 把 CCW 作品对象整理成模型好读的条目（公开接口 creation/* 与 creation/recommend 字段一致） */
+      const ccwWorkItem = (c) => {
+        const o = {
+          标题: stripHtml(c.title || '').slice(0, 60),
+          作品号: c.oid,
+        };
+        putIf(o, '链接', CCW_DETAIL_URL(c.oid));
+        putIf(o, '作者', c.student?.name ? stripHtml(c.student.name) : undefined);
+        putIf(o, '作者CCW号', c.student?.oid || c.studentOid);
+        putIf(o, '赞', c.likeCount);
+        putIf(o, '浏览', c.viewCount);
+        putIf(o, '收藏', c.favoriteCount);
+        putIf(o, '评论', c.commentCount);
+        putIf(o, '二创数', c.remixedCount);
+        const tags = [...(Array.isArray(c.tags) ? c.tags : []), ...(Array.isArray(c.hashTags) ? c.hashTags : [])]
+          .map((t) => stripHtml(typeof t === 'string' ? t : (t?.name || ''))).filter(Boolean);
+        putIf(o, '标签', tags.length ? [...new Set(tags)].slice(0, 4).join('、') : undefined);
+        putIf(o, '简介', c.description ? stripHtml(c.description).slice(0, 80) : undefined);
+        putIf(o, '封面', c.latestCoverLink || c.creationRelease?.coverLink || undefined);
+        putIf(o, '时间', c.createdAt ? shortTime(c.createdAt, timezone) : undefined);
+        return o;
+      };
+
+      /**
+       * CCW 作品搜索（community-web.ccw.site 公开 POST 接口，无需 token；GET 才要 token）：
+       *  - 带关键词：creation/search/page {title} 按点赞排序（title 返回干净标题，keyword 会带 <em> 高亮）
+       *  - 空关键词：creation/recommend = 热门/推荐作品
+       *  - 作者：先 es_student/search 解析 CCW 号，再 creation/page_by_student 列该作者作品
+       */
+      const searchCcwWorks = async (kw, { author = '', authorOid = '' } = {}) => {
+        if (author) {
+          let oid = authorOid;
+          if (!oid && /^[0-9a-f]{16,32}$/i.test(author)) oid = author;
+          if (!oid) {
+            const sr = await ccwOpenPost('es_student/search', { keyword: clampStr(author, 40) }, doFetch).catch(() => null);
+            const list = Array.isArray(sr?.data) ? sr.data : [];
+            const hit = list.find((s) => stripHtml(s.name) === author) || list[0];
+            oid = hit?.oid || '';
+          }
+          if (!oid) return `（CCW 社区没有找到作者「${author}」；可以先用 :[>search学生${author} 找 CCW 号）`;
+          const b = await ccwOpenPost('creation/page_by_student', {
+            page: 1, perPage: 8, sortField: 'likeCount', sortType: 'DESC', studentOids: [oid],
+          }, doFetch);
+          const arr = Array.isArray(b?.data) ? b.data : [];
+          if (!arr.length) return `（作者「${author}」在 CCW 还没有公开作品）`;
+          return JSON.stringify({
+            作者: author, 作者CCW号: oid, 作品数: b.totalNum ?? arr.length, 结果: arr.slice(0, 6).map(ccwWorkItem),
+          }).slice(0, 3600);
+        }
+        if (!kw) {
+          const r = await ccwOpenPost('creation/recommend', { num: 15 }, doFetch);
+          const arr = Array.isArray(r?.data) ? r.data : [];
+          if (!arr.length) return '（CCW 社区暂时没拿到推荐作品，可换 :[>search作品关键词 按标题搜）';
+          return JSON.stringify({
+            说明: 'CCW 热门/推荐作品（不带关键词时）；按主题搜用 :[>search作品关键词，看某作者用 :[>search作品作者:昵称',
+            结果: arr.slice(0, 8).map(ccwWorkItem),
+          }).slice(0, 3600);
+        }
+        const q = clampStr(kw, 40);
+        const b = await ccwOpenPost('creation/search/page', {
+          page: 1, perPage: 20, sortField: 'likeCount', sortType: 'DESC', title: q,
+        }, doFetch);
+        const arr = Array.isArray(b?.data) ? b.data : [];
+        if (!arr.length) return `（CCW 作品库没有找到标题包含「${q}」的作品；换个短点的关键词，或 :[>search作品 看热门）`;
+        return JSON.stringify({ 匹配总数: b.totalNum ?? arr.length, 结果: arr.slice(0, 8).map(ccwWorkItem) }).slice(0, 3600);
+      };
+
+      /** CCW 创作者榜（/users/ccw-creators，按粉丝数，来自 Kuke 社区接口；可带关键词本地筛） */
+      const searchCcwCreators = async (kw) => {
+        const q = clampStr(kw, 20);
+        const r = await kukeGet(ctx, '/users/ccw-creators', { limit: q ? 50 : 10, offset: 0 });
+        const arr = Array.isArray(r?.items) ? r.items : (Array.isArray(r) ? r : []);
+        if (!arr.length) return '（创作者榜暂时没有数据）';
+        const n = q.toLowerCase();
+        const ranked = arr.map((u, i) => ({ u, rank: i + 1 }));
+        const hit = q
+          ? ranked.filter(({ u }) => [u.nickname, u.ccw_name, u.username, u.ccw_bio, u.bio].some((x) => String(x || '').toLowerCase().includes(n)))
+          : ranked;
+        if (!hit.length) return `（创作者榜前 ${arr.length} 里没有名字/简介含「${q}」的；不带关键词看完整榜单：:[>search创作者）`;
+        return JSON.stringify({
+          说明: 'CCW 创作者榜（按粉丝数，Kuke 社区整理）',
+          结果: hit.slice(0, 8).map(({ u, rank }) => {
+            const o = { 排名: rank, 昵称: stripHtml(u.nickname || u.ccw_name), CCW昵称: u.ccw_name ? stripHtml(u.ccw_name) : undefined };
+            putIf(o, 'CCW号', u.ccw_student_oid);
+            putIf(o, '主页', CCW_PROFILE_URL(u.ccw_student_oid));
+            putIf(o, '粉丝', u.ccw_follower_count);
+            putIf(o, '作品', u.ccw_creation_count);
+            putIf(o, '获赞', u.ccw_like_count);
+            putIf(o, '浏览', u.ccw_view_count);
+            putIf(o, '简介', u.ccw_bio ? stripHtml(u.ccw_bio).slice(0, 50) : undefined);
+            return o;
+          }),
+        }).slice(0, 3600);
+      };
+
+      /** CCW 搜索热词（公开 POST search/hot_words，body 是字符串数组） */
+      const searchCcwHotWords = async () => {
+        const r = await ccwOpenPost('search/hot_words', {}, doFetch);
+        const arr = Array.isArray(r) ? r : (Array.isArray(r?.data) ? r.data : (Array.isArray(r?.words) ? r.words : []));
+        const words = arr.map((x) => stripHtml(typeof x === 'string' ? x : (x?.word || x?.name || ''))).filter(Boolean);
+        if (!words.length) return '（暂时没拿到 CCW 搜索热词）';
+        return JSON.stringify({ 说明: 'CCW 搜索热词（可拿去 :[>search作品关键词 / :[>search帖子关键词）', 热词: words.slice(0, 12) });
+      };
+
+      /** CCW 社区速览：热词 + 热门作品 + 创作者榜 + 动态广场（有人问“社区有什么/最近有啥新鲜事”时一次给全） */
+      const searchCcwCommunity = async () => {
+        const [hotR, recR, creatorR, postR] = await Promise.all([
+          safe(() => ccwOpenPost('search/hot_words', {}, doFetch)),
+          safe(() => ccwOpenPost('creation/recommend', { num: 15 }, doFetch)),
+          safe(() => kukeGet(ctx, '/users/ccw-creators', { limit: 6, offset: 0 })),
+          safe(() => searchPosts('')),
+        ]);
+        const parts = [];
+        if (hotR.ok) {
+          const arr = Array.isArray(hotR.value) ? hotR.value : (hotR.value?.data || []);
+          const words = arr.map((x) => stripHtml(typeof x === 'string' ? x : (x?.word || x?.name || ''))).filter(Boolean);
+          if (words.length) parts.push(`热门搜索词：${words.slice(0, 10).join('、')}`);
+        }
+        if (recR.ok) {
+          const arr = Array.isArray(recR.value?.data) ? recR.value.data : [];
+          if (arr.length) parts.push(`热门作品（可用 :[>search作品关键词 继续按主题搜）：\n${JSON.stringify(arr.slice(0, 5).map(ccwWorkItem))}`);
+        }
+        if (creatorR.ok) {
+          const arr = Array.isArray(creatorR.value?.items) ? creatorR.value.items : [];
+          const lines = arr.slice(0, 5).map((u, i) => `${i + 1}. ${stripHtml(u.ccw_name || u.nickname)}（粉丝 ${u.ccw_follower_count ?? '?'}，作品 ${u.ccw_creation_count ?? '?'}，CCW号 ${u.ccw_student_oid || '?'}）`);
+          if (lines.length) parts.push(`创作者榜前 5：\n${lines.join('\n')}`);
+        }
+        if (postR.ok && typeof postR.value === 'string' && !/^（/.test(postR.value)) {
+          let brief = postR.value;
+          try {
+            const arr = JSON.parse(postR.value);
+            if (Array.isArray(arr)) brief = arr.slice(0, 4).map((p) => `- ${p.作者}：${String(p.内容 || '').slice(0, 50)}（赞 ${p.赞 ?? 0}）`).join('\n');
+          } catch { /* 保持原文 */ }
+          parts.push(`动态广场热门：\n${brief}`);
+        }
+        if (!parts.length) return '（CCW 社区信息暂时都拿不到，稍后再试，或改用 :[>search作品 / :[>search动态）';
+        return parts.join('\n\n');
+      };
+
+      // ------------------------------------------------------------------ 更深一层的查询（来自 ccw-api-api / KukeChat-Server 的公开接口）
+
+      /** CCW 作品详情（creation/detail + 评论区高赞 comment/page_by_topic） */
+      const searchCcwWorkDetail = async (rawOid) => {
+        const text = String(rawOid || '').trim();
+        const oid = text.match(/[0-9a-f]{16,32}/i)?.[0] || '';
+        if (!oid) return '（需要作品号：:[>search作品详情作品号；作品号可从 :[>search作品关键词 结果的「作品号」拿到）';
+        const [dR, cR] = await Promise.all([
+          safe(() => ccwOpenPost('creation/detail', { oid, accessKey: '', mode: '' }, doFetch)),
+          safe(() => ccwOpenPost('comment/page_by_topic', { sectionType: 'COMMENT', subjectOid: oid, subjectType: 'CREATION' }, doFetch)),
+        ]);
+        if (!dR.ok) throw dR.error;
+        const d = dR.value && typeof dR.value === 'object' ? dR.value : {};
+        if (!d.title && !d.oid) return `（CCW 没有找到作品 ${oid}）`;
+        const base = ccwWorkItem(d);
+        putIf(base, '更新时间', d.updatedAt ? shortTime(d.updatedAt, timezone) : undefined);
+        if (d.description) base.简介全文 = stripHtml(d.description).slice(0, 400);
+        const rel = d.creationRelease;
+        if (rel && typeof rel === 'object') {
+          const bits = [];
+          if (rel.version) bits.push(`版本 ${rel.version}`);
+          if (rel.customVersion) bits.push(`自定义版本 ${rel.customVersion}`);
+          if (rel.updatedAt || rel.createdAt) bits.push(`发布 ${shortTime(rel.updatedAt || rel.createdAt, timezone)}`);
+          putIf(base, '当前发布', bits.join(' · ') || undefined);
+          putIf(base, '更新说明', rel.description ? stripHtml(rel.description).slice(0, 100) : undefined);
+        }
+        const members = Array.isArray(d.teamMemberRespList)
+          ? d.teamMemberRespList.map((m) => stripHtml(m?.nickname || m?.name || m?.user?.nickname || '')).filter(Boolean)
+          : [];
+        putIf(base, '团队成员', members.length ? members.slice(0, 8) : undefined);
+        putIf(base, '评论总数', d.commentCount);
+        if (cR.ok) {
+          const all = Array.isArray(cR.value?.data) ? cR.value.data : [];
+          const top = all.slice().sort((a, b) => (Number(b.likeCount) || 0) - (Number(a.likeCount) || 0)).slice(0, 4).map((c) => {
+            const co = {
+              评论者: stripHtml(c.commenter?.name || c.commenter?.nickname || '?'),
+              内容: stripHtml(c.content || '').slice(0, 120),
+            };
+            putIf(co, '赞', c.likeCount);
+            putIf(co, '回复数', c.replyCount);
+            return co;
+          }).filter((c) => c.内容);
+          if (top.length) base.热门评论 = top;
+        }
+        return JSON.stringify(base).slice(0, 3600);
+      };
+
+      /** CCW 星球（hash_tag，作品话题圈）搜索 */
+      const searchCcwHashTags = async (kw) => {
+        const q = clampStr(kw, 30);
+        const b = await ccwOpenPost('hash_tag/search/v2', { keyword: q }, doFetch);
+        const arr = Array.isArray(b?.data) ? b.data : [];
+        if (!arr.length) return `（CCW 星球里没有找到「${q}」；星球是 CCW 的作品话题圈，比如 游戏、动画、教程）`;
+        return JSON.stringify({
+          说明: 'CCW 星球（作品话题圈）',
+          结果: arr.slice(0, 8).map((h) => {
+            const o = { 星球: stripHtml(h.identifier || h.name || ''), 星球ID: h.id };
+            putIf(o, '简介', h.description ? stripHtml(h.description).slice(0, 80) : undefined);
+            putIf(o, '作品数', h.creationCount);
+            putIf(o, '成员数', h.memberCount);
+            putIf(o, '收藏数', h.favoritedStudentCount);
+            return o;
+          }),
+        }).slice(0, 3600);
+      };
+
+      /** CCW 官方推荐创作者（recommend_creator/list：精选/潜力） */
+      const searchCcwRecommendedCreators = async () => {
+        const r = await ccwOpenPost('recommend_creator/list', { excellentCount: 6, potentialCount: 6 }, doFetch);
+        const list = Array.isArray(r) ? r : [];
+        if (!list.length) return '（暂时没拿到 CCW 推荐创作者）';
+        return JSON.stringify({
+          说明: 'CCW 官方推荐创作者（精选 / 潜力）',
+          结果: list.slice(0, 10).map((c) => {
+            const o = {
+              昵称: stripHtml(c.name || ''),
+              类型: c.creatorType === 'POTENTIAL' ? '潜力创作者' : '精选创作者',
+              CCW号: c.studentOid,
+            };
+            putIf(o, '粉丝', c.followerCount);
+            putIf(o, '作品', c.creationCount);
+            putIf(o, '简介', c.bio ? stripHtml(c.bio).slice(0, 60) : undefined);
+            putIf(o, '主页', CCW_PROFILE_URL(c.studentOid));
+            return o;
+          }),
+        }).slice(0, 3600);
+      };
+
+      /** CCW 精选/潜力作品列表（creation/excellent/list | creation/potential/list） */
+      const searchCcwCuratedWorks = async (listName) => {
+        const r = await ccwOpenPost(listName, { num: 12 }, doFetch);
+        const list = Array.isArray(r) ? r : [];
+        if (!list.length) return '（暂时没拿到这类作品）';
+        return JSON.stringify({
+          说明: listName === 'creation/excellent/list' ? 'CCW 精选作品' : 'CCW 潜力作品',
+          结果: list.slice(0, 8).map(ccwWorkItem),
+        }).slice(0, 3600);
+      };
+
+      /** CCW 作品评论（comment/page_by_topic） */
+      const searchCcwWorkComments = async (rawOid) => {
+        const oid = String(rawOid || '').match(/[0-9a-f]{24}/i)?.[0] || '';
+        if (!oid) return '（需要 CCW 作品号（24位十六进制）：先 :[>search作品关键词 拿「作品号」，再用 :[>search作品评论作品号）';
+        const r = await ccwOpenPost('comment/page_by_topic', { sectionType: 'COMMENT', subjectOid: oid, subjectType: 'CREATION' }, doFetch);
+        const arr = Array.isArray(r?.data) ? r.data : (Array.isArray(r) ? r : []);
+        if (!arr.length) return `（作品 ${oid} 还没有评论）`;
+        return JSON.stringify({
+          作品号: oid,
+          评论数: r?.totalNum ?? arr.length,
+          评论: arr.slice(0, 10).map((c) => {
+            const o = {
+              评论者: stripHtml(c.commenter?.name || c.commenter?.nickname || c.author?.name || '?'),
+              内容: stripHtml(c.content ?? c.text ?? '').slice(0, 180),
+            };
+            putIf(o, '赞', c.likeCount);
+            putIf(o, '回复数', c.replyCount);
+            putIf(o, '时间', c.createdAt ? shortTime(c.createdAt, timezone) : undefined);
+            return o;
+          }),
+        }).slice(0, 3200);
+      };
+
+      /** Kuke 动态（帖子）详情 + 评论摘录 */
+      const searchPostDetail = async (rawId) => {
+        const id = String(rawId || '').match(/\d+/)?.[0];
+        if (!id) return '（需要动态ID（数字）：先 :[>search动态关键词 或 :[>search动态 拿「动态ID」，再用 :[>search动态详情动态ID）';
+        const [pR, cR] = await Promise.all([
+          safe(() => kukeGet(ctx, `/posts/${id}`)),
+          safe(() => kukeGet(ctx, `/posts/${id}/comments`, { limit: 10 })),
+        ]);
+        if (!pR.ok) throw pR.error;
+        const p = pR.value || {};
+        const o = {
+          动态ID: p.id ?? Number(id),
+          作者: p.author?.nickname || p.author?.name || `用户${p.author_id ?? '?'}`,
+          作者ID: p.author_id,
+          内容: stripHtml(String(p.content || '')).slice(0, 400),
+        };
+        putIf(o, '作者简介', p.author?.bio ? stripHtml(p.author.bio).slice(0, 50) : undefined);
+        const topicList = (p.topics || []).map((t) => stripHtml(typeof t === 'string' ? t : (t?.name || ''))).filter(Boolean);
+        putIf(o, '话题', topicList.length ? topicList : undefined);
+        putIf(o, '赞', p.like_count);
+        putIf(o, '评论数', p.comment_count);
+        putIf(o, '图片', Array.isArray(p.image_urls) && p.image_urls.length ? p.image_urls.slice(0, 4) : undefined);
+        putIf(o, '时间', p.created_at ? shortTime(p.created_at, timezone) : undefined);
+        if (p.repost_of) o.转发自 = p.repost_of.id ?? p.repost_of_id ?? true;
+        if (cR.ok) {
+          const cls = Array.isArray(cR.value) ? cR.value : (cR.value?.items || []);
+          const comments = cls.slice(0, 8).map((c) => {
+            const co = {
+              作者: c.author?.nickname || c.author?.name || `用户${c.author_id ?? '?'}`,
+              内容: stripHtml(String(c.content || c.text || '')).slice(0, 120),
+            };
+            putIf(co, '赞', c.like_count);
+            putIf(co, '时间', c.created_at ? shortTime(c.created_at, timezone) : undefined);
+            return co;
+          }).filter((c) => c.内容);
+          if (comments.length) o.评论摘录 = comments;
+        }
+        return JSON.stringify(o).slice(0, 3600);
+      };
+
+      /** 某条消息的前后文（当前群；GET /conversations/{cid}/messages/{id}/context） */
+      const searchMessageContext = async (rawId) => {
+        const id = String(rawId || '').match(/\d+/)?.[0];
+        if (!id) return '（需要消息ID（# 后面的数字）：如 :[>search上下文1637082）';
+        const list = await kukeGet(ctx, `/conversations/${ctx.conversationId}/messages/${id}/context`, { before: 6, after: 6 });
+        const arr = Array.isArray(list) ? list : (list?.items || []);
+        if (!arr.length) return `（没找到消息 #${id} 附近的上下文）`;
+        const myId = ctx.botUserId;
+        const myName = ctx.botName || 'XCAI';
+        const lines = arr.map((m) => {
+          const name = m.sender_display_name || m.sender?.nickname || `用户${m.sender_id}`;
+          const isMe = myId != null && Number(m.sender_id) === Number(myId);
+          const who = isMe ? myName : `${name}(#${m.sender_id})`;
+          const lvTag = isMe ? '' : senderLevelTag(m);
+          return `#${m.id} ${shortTime(m.created_at, timezone)} ${who}${lvTag}：${humanizeMessageContent(m).replace(/\s+/g, ' ').slice(0, 160)}`;
+        });
+        return JSON.stringify({ 锚点消息: Number(id), 共: lines.length, 上下文: lines }).slice(0, 3600);
+      };
+
+      /** 本群精华消息 */
+      const searchFeatured = async () => {
+        const data = await kukeGet(ctx, `/conversations/${ctx.conversationId}/featured-messages`);
+        const arr = Array.isArray(data) ? data : (data?.items || []);
+        if (!arr.length) return '（本群还没有设精华消息）';
+        return JSON.stringify({
+          精华消息: arr.slice(0, 12).map((f) => {
+            const m = f.message || {};
+            const o = { id: f.message_id ?? m.id, 设为精华: shortTime(f.created_at, timezone) };
+            putIf(o, '设精人', f.set_by?.nickname || f.set_by?.name);
+            putIf(o, '发送者', m.sender_display_name || m.sender?.nickname);
+            putIf(o, '群等级', m.sender_level);
+            putIf(o, '内容', stripHtml(humanizeMessageContent(m)).slice(0, 160));
+            if (f.recalled) o.已撤回 = true;
+            return o;
+          }),
+        }).slice(0, 3200);
+      };
+
+      /** 本群群公告列表 */
+      const searchAnnouncements = async () => {
+        const data = await kukeGet(ctx, `/conversations/${ctx.conversationId}/announcements`);
+        const arr = Array.isArray(data) ? data : (data?.items || []);
+        if (!arr.length) return '（本群没有群公告）';
+        return JSON.stringify({
+          群公告: arr.slice(0, 8).map((a) => {
+            const o = { 公告ID: a.id, 内容: stripHtml(a.content || '').slice(0, 300) };
+            putIf(o, '发布者', a.author_display_name || a.author?.nickname);
+            if (a.pinned) o.置顶 = true;
+            putIf(o, '时间', a.created_at ? shortTime(a.created_at, timezone) : undefined);
+            putIf(o, '已确认人数', a.confirmed_count || undefined);
+            return o;
+          }),
+        }).slice(0, 3200);
+      };
+
+      /** 本群排行榜（活跃/等级/发言/签到） */
+      const searchLeaderboard = async (kw) => {
+        const s = String(kw || '');
+        const type = /等级|level/i.test(s) ? 'level' : /发言|消息|message/i.test(s) ? 'message' : /签到|checkin/i.test(s) ? 'checkin_streak' : 'activity';
+        const period = /今日|今天|today/i.test(s) ? 'today' : /本周|这周|week/i.test(s) ? 'week' : /本月|这个月|month/i.test(s) ? 'month' : 'all';
+        const data = await kukeGet(ctx, `/conversations/${ctx.conversationId}/leaderboard`, { type, period, limit: 10 });
+        const items = Array.isArray(data?.items) ? data.items : [];
+        if (!items.length) return '（暂时没有排行榜数据）';
+        const typeLabel = { activity: '活跃', level: '等级', message: '发言', checkin_streak: '签到' }[type] || type;
+        const periodLabel = { today: '今日', week: '本周', month: '本月', all: '总榜' }[period] || period;
+        return JSON.stringify({
+          榜单: `${periodLabel}${typeLabel}榜`,
+          结果: items.slice(0, 10).map((it) => {
+            const o = { 排名: it.rank, 昵称: it.user?.nickname || `用户${it.user_id}`, 用户ID: it.user_id };
+            putIf(o, '等级', it.level);
+            putIf(o, '活跃分', it.activity_score);
+            putIf(o, '发言数', it.message_count);
+            putIf(o, '签到次数', it.checkin_count ?? it.total_checkins);
+            putIf(o, '连续签到', it.current_checkin_streak);
+            return o;
+          }),
+        }).slice(0, 3600);
+      };
+
+      /** 全局聊天记录搜索（跨群/私聊，Kuke 客户端「搜索结果」分页） */
+      const searchChatHistory = async (kw) => {
+        const q = clampStr(kw, 100);
+        if (!q) return 'Error: 格式 :[>search聊天记录关键词（要写关键词）';
+        const data = await kukeGet(ctx, '/search/messages', { q, limit: 12 });
+        const items = Array.isArray(data?.items) ? data.items : [];
+        if (!items.length) return `（最近聊天记录里没有找到「${q}」）`;
+        return JSON.stringify({
+          匹配总数: data.total ?? items.length,
+          结果: items.slice(0, 10).map((it) => {
+            const m = it.message || {};
+            const conv = it.conversation || {};
+            const o = {
+              群: conv.display_title || conv.title || conv.id || m.conversation_id,
+              群号: conv.id ?? m.conversation_id,
+              消息ID: m.id,
+              发送者: m.sender_display_name || m.sender?.nickname || `用户${m.sender_id ?? '?'}`,
+              发送者ID: m.sender_id,
+              时间: shortTime(m.created_at, timezone),
+              内容: stripHtml(it.snippet || humanizeMessageContent(m)).slice(0, 140),
+            };
+            putIf(o, '类别', it.category && it.category !== 'text' ? it.category : undefined);
+            putIf(o, '群等级', m.sender_level);
+            return o;
+          }),
+        }).slice(0, 3600);
+      };
+
+      /** 账号等级（和群等级是两套！）：/users/{id}/level、/levels/leaderboard、/levels/rules */
+      const searchAccountLevel = async (kw) => {
+        const q = clampStr(kw, 100);
+        if (/规则|公式|怎么算|说明/.test(q)) {
+          const rules = await kukeGet(ctx, '/levels/rules');
+          return JSON.stringify(rules).slice(0, 2400);
+        }
+        // 具体某人：纯数字用户ID / @昵称
+        if (q) {
+          let uid = /^\d+$/.test(q) ? Number(q) : null;
+          if (!uid) {
+            const r = await resolveUser(q, ctx);
+            uid = r?.id ?? r?.user?.id ?? null;
+          }
+          if (uid) {
+            const card = await kukeGet(ctx, `/users/${uid}/level`);
+            const u = await fetchUserById(ctx, uid).catch(() => null);
+            return JSON.stringify({
+              用户ID: uid,
+              昵称: u?.user?.nickname || undefined,
+              账号等级: card?.level ?? card?.account_level,
+              说明: '这是账号等级（全站通用），不是本群等级',
+              ...card,
+            }).slice(0, 2000);
+          }
+        }
+        const period = /本月|这个月|month/i.test(q) ? 'month' : 'all';
+        const data = await kukeGet(ctx, '/levels/leaderboard', { period, limit: 10 });
+        let items = Array.isArray(data?.items) ? data.items : [];
+        if (q) {
+          const n = q.toLowerCase();
+          items = items.filter((it) => `${it.user?.nickname || ''} ${it.user?.username || ''} ${it.user_id || it.user?.id || ''}`.toLowerCase().includes(n));
+        }
+        if (!items.length) return `（账号等级榜没有匹配「${q}」的，可试 :[>search账号等级 看总榜）`;
+        return JSON.stringify({
+          榜单: period === 'month' ? '本月账号等级榜' : '账号等级总榜',
+          说明: '账号等级（全站）与群等级是两套独立等级',
+          结果: items.slice(0, 10).map((it) => ({
+            排名: it.rank,
+            昵称: it.user?.nickname || `用户${it.user_id ?? it.user?.id}`,
+            用户ID: it.user_id ?? it.user?.id,
+            账号等级: it.level,
+            活跃天数: it.active_days,
+            新增经验: it.gained ?? it.level_exp_gained,
+          })),
+        }).slice(0, 3000);
+      };
+
+      /** 群任务/待办（/tasks） */
+      const searchTasks = async (kw) => {
+        const q = clampStr(kw, 40);
+        const data = await kukeGet(ctx, '/tasks', { conversation_id: ctx.conversationId, include_completed: true, limit: 50 });
+        let arr = Array.isArray(data) ? data : (data?.items || []);
+        if (q) {
+          const n = q.toLowerCase();
+          arr = arr.filter((t) => `${t.title || ''} ${t.description || ''} ${t.status || ''}`.toLowerCase().includes(n));
+        }
+        if (!arr.length) return `（本群没有${q ? `匹配「${q}」的` : ''}任务/待办）`;
+        return JSON.stringify(arr.slice(0, 15).map((t) => {
+          const o = { 任务ID: t.id, 标题: t.title, 状态: t.status };
+          putIf(o, '优先级', t.priority);
+          putIf(o, '截止', t.due_at);
+          putIf(o, '负责人', Array.isArray(t.assignees) ? t.assignees.map((u) => u.nickname || u.username || u.id).join('、') : undefined);
+          putIf(o, '说明', t.description ? stripHtml(t.description).slice(0, 100) : undefined);
+          putIf(o, '创建者', t.creator?.nickname || t.creator?.username);
+          return o;
+        })).slice(0, 3000);
+      };
+
+      /** 本群收藏的消息（/conversations/{cid}/bookmarks） */
+      const searchBookmarks = async (kw) => {
+        const q = clampStr(kw, 40);
+        const data = await kukeGet(ctx, `/conversations/${ctx.conversationId}/bookmarks`);
+        let arr = Array.isArray(data) ? data : (data?.items || []);
+        if (q) {
+          const n = q.toLowerCase();
+          arr = arr.filter((m) => `${humanizeMessageContent(m)} ${m.sender_display_name || ''}`.toLowerCase().includes(n));
+        }
+        if (!arr.length) return `（本群没有${q ? `匹配「${q}」的` : ''}收藏消息）`;
+        return JSON.stringify(arr.slice(0, 12).map((m) => {
+          const o = {
+            消息ID: m.id,
+            发送者: m.sender_display_name || m.sender?.nickname,
+            时间: shortTime(m.created_at, timezone),
+            内容: stripHtml(humanizeMessageContent(m)).slice(0, 160),
+          };
+          putIf(o, '群等级', m.sender_level);
+          return o;
+        })).slice(0, 2800);
+      };
+
+      /** 站内官方公告（/announcements，所有用户可见） */
+      const searchSiteAnnouncements = async (kw) => {
+        const q = clampStr(kw, 40);
+        const data = await kukeGet(ctx, '/announcements');
+        let arr = Array.isArray(data) ? data : (data?.items || []);
+        if (q) {
+          const n = q.toLowerCase();
+          arr = arr.filter((a) => `${a.title || ''} ${a.content || ''}`.toLowerCase().includes(n));
+        }
+        if (!arr.length) return `（没有${q ? `匹配「${q}」的` : ''}站内公告）`;
+        return JSON.stringify(arr.slice(0, 8).map((a) => {
+          const o = { 公告ID: a.id, 标题: a.title || '' };
+          putIf(o, '内容', stripHtml(a.content || '').slice(0, 300));
+          putIf(o, '置顶', a.pinned ? true : undefined);
+          putIf(o, '时间', a.created_at || a.published_at ? shortTime(a.created_at || a.published_at, timezone) : undefined);
+          return o;
+        })).slice(0, 3200);
+      };
+
+      /** 礼物图鉴（/gifts/catalog） */
+      const searchGifts = async (kw) => {
+        const q = clampStr(kw, 30);
+        const data = await kukeGet(ctx, '/gifts/catalog');
+        const all = Array.isArray(data?.gifts) ? data.gifts : (Array.isArray(data) ? data : []);
+        const n = q.toLowerCase();
+        const hit = q ? all.filter((g) => `${g.name || ''} ${g.key || ''} ${g.description || ''}`.toLowerCase().includes(n)) : all;
+        if (!hit.length) return `（礼物图鉴里没有${q ? `「${q}」` : '礼物'}）`;
+        return JSON.stringify({
+          说明: data?.charm_label ? `心意值：${data.charm_label}` : undefined,
+          礼物: hit.slice(0, 20).map((g) => ({ 名称: g.name, key: g.key, 价格: g.price, 档位: g.tier })),
+        }).slice(0, 2600);
+      };
+
+      /** 商店（/shop，只读看商品） */
+      const searchShop = async (kw) => {
+        const q = clampStr(kw, 30);
+        const data = await kukeGet(ctx, '/shop');
+        const all = Array.isArray(data?.items) ? data.items : (Array.isArray(data) ? data : []);
+        const n = q.toLowerCase();
+        const hit = q ? all.filter((it) => `${it.name || it.title || ''} ${it.key || it.sku || ''} ${it.description || ''} ${it.category || ''}`.toLowerCase().includes(n)) : all;
+        if (!hit.length) return `（商店里没有匹配「${q || '商品'}」的）`;
+        return JSON.stringify({
+          分类: Array.isArray(data?.categories) ? data.categories.map((c) => c.name || c.title || c).slice(0, 12) : undefined,
+          商品: hit.slice(0, 20).map((it) => {
+            const o = { 名称: it.name || it.title, sku: it.sku || it.key };
+            putIf(o, '价格', it.price ?? it.cost);
+            putIf(o, '分类', it.category || it.category_name);
+            putIf(o, '说明', it.description ? stripHtml(it.description).slice(0, 80) : undefined);
+            return o;
+          }),
+        }).slice(0, 3000);
+      };
+
+      /** 本群打卡/签到状态（/conversations/{cid}/checkin/me） */
+      const searchCheckin = async () => {
+        const data = await kukeGet(ctx, `/conversations/${ctx.conversationId}/checkin/me`);
+        return JSON.stringify(data || {}).slice(0, 1600);
+      };
+
+      /** 群文件（Bot API；按文件名筛选） */
+      const searchGroupFiles = async (kw) => {
+        const q = clampStr(kw, 60);
+        const fn = ctx.listGroupFiles || listGroupFiles;
+        const data = await fn(ctx.conversationId, { q, limit: 20 });
+        const arr = Array.isArray(data) ? data : (data?.items || data?.files || []);
+        if (!arr.length) return `（群文件里没有${q ? `匹配「${q}」的` : '文件'}）`;
+        return JSON.stringify(arr.slice(0, 20).map((f) => ({
+          文件ID: f.id,
+          名称: f.name || f.file_name || f.filename || '',
+          大小: f.size ?? f.file_size,
+          上传者ID: f.uploader_id ?? f.uploader?.id,
+          时间: f.created_at || f.createdAt,
+        }))).slice(0, 2600);
+      };
+
+      /** 本群自定义表情（/conversations/{cid}/emojis） */
+      const searchGroupEmojis = async (kw) => {
+        const q = clampStr(kw, 30);
+        const data = await kukeGet(ctx, `/conversations/${ctx.conversationId}/emojis`);
+        const arr = Array.isArray(data) ? data : (data?.items || []);
+        const n = q.toLowerCase();
+        const hit = q ? arr.filter((e) => String(e.name || '').toLowerCase().includes(n)) : arr;
+        if (!hit.length) return `（本群没有${q ? `名字含「${q}」的` : ''}表情包）`;
+        return hit.slice(0, 16).map((e) => `${e.name || '表情'}：${e.url}`).join('\n');
+      };
+
+      const label = { 用户: '站内用户', 成员: '本群成员', 群: '站内群', 消息: '本群消息', 聊天记录: '站内聊天记录', 账号等级: '账号等级', 站公告: '站内公告', 任务: '群任务', 收藏: '本群收藏消息', 礼物: '礼物图鉴', 商品: '商店商品', 签到: '本群签到', 文件: '群文件', 群表情: '本群表情', 动态: '动态广场', 话题: '动态话题', 机器人: '机器人广场', 组队: '组队中心', 学生: 'CCW 学生', 帖子: 'CCW 帖子', 表情: 'CCW 表情包', 作品: 'CCW 作品', 创作者: 'CCW 创作者榜', 热词: 'CCW 搜索热词', 社区: 'CCW 社区', 作品详情: 'CCW 作品详情', 星球: 'CCW 星球', 推荐作者: 'CCW 推荐作者', 动态详情: '动态详情', 上下文: '消息上下文', 精华: '群精华消息', 公告: '群公告', 排行榜: '群排行榜' };
+      const TYPE_LIST = '用户/成员/群/消息/聊天记录/动态/话题/机器人/组队/学生/帖子/表情/作品/作品详情/创作者/推荐作者/星球/热词/社区/动态详情/上下文/精华/公告/站公告/排行榜/账号等级/任务/收藏/礼物/商品/签到/文件/群表情';
       try {
         const wrap = (prefix, out) => (String(out).startsWith('Error:') ? String(out) : `${prefix}\n${out}`);
+        // 关键词统一走 cleanKeyword：去掉模型粘在参数后的整句解释/括号备注，避免上游 422
+        const kw = cleanKeyword(body);
         if (type === '用户') {
-          if (!body) return 'Error: 格式 :[>search用户关键词';
-          return wrap('【站内用户】', await searchKukeUsers(body));
+          if (!kw) return 'Error: 格式 :[>search用户关键词';
+          return wrap('【站内用户】', await searchKukeUsers(kw));
         }
         if (type === '群') {
-          if (!body) return 'Error: 格式 :[>search群关键词';
-          return wrap('【站内群】', await searchKukeGroups(body));
+          if (!kw) return 'Error: 格式 :[>search群关键词';
+          return wrap('【站内群】', await searchKukeGroups(kw));
         }
         if (type === '成员') {
-          return wrap('【本群成员】', await searchMembers(body));
+          return wrap('【本群成员】', await searchMembers(kw));
         }
         if (type === '消息') {
           return wrap('【本群消息】', await searchMessages(body));
         }
         if (type === '动态') {
-          return wrap('【动态广场】', await searchPosts(body));
+          return wrap('【动态广场】', await searchPosts(kw));
         }
         if (type === '话题') {
-          return wrap('【动态话题】', await searchTopics(body));
+          return wrap('【动态话题】', await searchTopics(kw));
         }
         if (type === '机器人') {
-          return wrap('【机器人广场】', await searchBots(body));
+          return wrap('【机器人广场】', await searchBots(kw));
         }
         if (type === '组队') {
-          return wrap('【GameJam 组队中心】', await searchTeamup(body));
+          return wrap('【GameJam 组队中心】', await searchTeamup(kw));
         }
         if (type === '学生') {
-          if (!body) return 'Error: 格式 :[>search学生关键词';
-          return wrap('【CCW 学生】', await searchCcwStudents(body));
+          if (!kw) return 'Error: 格式 :[>search学生关键词';
+          return wrap('【CCW 学生】', await searchCcwStudents(kw));
         }
         if (type === '帖子') {
-          if (!body) return 'Error: 格式 :[>search帖子关键词';
-          return wrap('【CCW 帖子】', await searchCcwPosts(body));
+          if (!kw) return 'Error: 格式 :[>search帖子关键词';
+          return wrap('【CCW 帖子】', await searchCcwPosts(kw));
         }
         if (type === '表情') {
-          if (!body) return 'Error: 格式 :[>search表情关键词';
-          return wrap('【CCW 表情包】', await searchCcwEmojis(body));
+          if (!kw) return 'Error: 格式 :[>search表情关键词';
+          return wrap('【CCW 表情包】', await searchCcwEmojis(kw));
         }
-        // 综合：站内用户 + 站内动态 + CCW 学生 + CCW 帖子
-        if (!body) return 'Error: 说明要搜什么：:[>search关键词（综合），或 :[>search类型:关键词（用户/成员/群/消息/动态/话题/机器人/组队/学生/帖子/表情）';
-        const [uR, pR, sR, cR] = await Promise.all([
-          safe(() => searchKukeUsers(body, 4)),
-          safe(() => searchPosts(body)),
-          safe(() => searchCcwStudents(body)),
-          safe(() => searchCcwPosts(body)),
+        if (type === '作品') {
+          // 作品作者:昵称 → 列该作者的作品；作品精选 / 作品潜力 → CCW 榜单；作品关键词 → 按标题搜；作品（空）→ 热门推荐
+          const am = body.match(/^作者[:：\s]*([\s\S]*)$/);
+          if (am) {
+            const author = cleanKeyword(am[1], 30);
+            if (!author) return 'Error: 格式 :[>search作品作者:昵称（看某位作者的作品）';
+            return wrap('【CCW 作品】', await searchCcwWorks('', { author }));
+          }
+          const curated = body.match(/^(精选|优秀|潜力|新作)[:：\s]*([\s\S]*)$/);
+          if (curated) {
+            const listName = /潜力|新作/.test(curated[1]) ? 'creation/potential/list' : 'creation/excellent/list';
+            return wrap('【CCW 作品】', await searchCcwCuratedWorks(listName));
+          }
+          return wrap('【CCW 作品】', await searchCcwWorks(cleanKeyword(body, 40)));
+        }
+        if (type === '作品详情') {
+          return wrap('【CCW 作品详情】', await searchCcwWorkDetail(kw || body));
+        }
+        if (type === '作品评论') {
+          return wrap('【CCW 作品评论】', await searchCcwWorkComments(kw || body));
+        }
+        if (type === '星球') {
+          if (!kw) return 'Error: 格式 :[>search星球关键词（CCW 星球/作品话题圈）';
+          return wrap('【CCW 星球】', await searchCcwHashTags(kw));
+        }
+        if (type === '推荐作者') {
+          return wrap('【CCW 推荐创作者】', await searchCcwRecommendedCreators());
+        }
+        if (type === '动态详情') {
+          return wrap('【动态详情】', await searchPostDetail(body));
+        }
+        if (type === '上下文') {
+          return wrap('【消息上下文】', await searchMessageContext(body));
+        }
+        if (type === '精华') {
+          return wrap('【群精华消息】', await searchFeatured());
+        }
+        if (type === '公告') {
+          return wrap('【群公告】', await searchAnnouncements());
+        }
+        if (type === '排行榜') {
+          return wrap('【群排行榜】', await searchLeaderboard(kw));
+        }
+        if (type === '聊天记录') {
+          return wrap('【站内聊天记录】', await searchChatHistory(kw));
+        }
+        if (type === '账号等级') {
+          return wrap('【账号等级】', await searchAccountLevel(kw));
+        }
+        if (type === '任务') {
+          return wrap('【群任务/待办】', await searchTasks(kw));
+        }
+        if (type === '收藏') {
+          return wrap('【本群收藏消息】', await searchBookmarks(kw));
+        }
+        if (type === '站公告') {
+          return wrap('【站内公告】', await searchSiteAnnouncements(kw));
+        }
+        if (type === '礼物') {
+          return wrap('【礼物图鉴】', await searchGifts(kw));
+        }
+        if (type === '商品') {
+          return wrap('【商店商品】', await searchShop(kw));
+        }
+        if (type === '签到') {
+          return wrap('【本群签到】', await searchCheckin());
+        }
+        if (type === '文件') {
+          return wrap('【群文件】', await searchGroupFiles(kw));
+        }
+        if (type === '群表情') {
+          return wrap('【本群表情】', await searchGroupEmojis(kw));
+        }
+        if (type === '创作者') {
+          return wrap('【CCW 创作者榜】', await searchCcwCreators(kw));
+        }
+        if (type === '热词') {
+          return wrap('【CCW 热词】', await searchCcwHotWords());
+        }
+        if (type === '社区') {
+          return wrap('【CCW 社区】', await searchCcwCommunity());
+        }
+        // 综合：站内用户 + 站内动态 + CCW 学生 + CCW 帖子 + CCW 作品
+        if (!kw) return `Error: 说明要搜什么：:[>search关键词（综合），或 :[>search类型:关键词（${TYPE_LIST}）`;
+        const allKw = kw;
+        const [uR, pR, sR, cR, wR] = await Promise.all([
+          safe(() => searchKukeUsers(allKw, 4)),
+          safe(() => searchPosts(allKw)),
+          safe(() => searchCcwStudents(allKw)),
+          safe(() => searchCcwPosts(allKw)),
+          safe(() => searchCcwWorks(allKw)),
         ]);
         const parts = [];
         parts.push(`【站内用户】\n${uR.ok ? uR.value : '不可用' + explainCommunityError(uR.error)}`);
         parts.push(`【动态广场】\n${pR.ok ? pR.value : '不可用' + explainCommunityError(pR.error)}`);
         parts.push(`【CCW 学生】\n${sR.ok ? sR.value : '不可用：' + String(sR.error?.message || sR.error).slice(0, 100)}`);
         parts.push(`【CCW 帖子】\n${cR.ok ? cR.value : '不可用：' + String(cR.error?.message || cR.error).slice(0, 100)}`);
+        parts.push(`【CCW 作品】\n${wR.ok ? wR.value : '不可用：' + String(wR.error?.message || wR.error).slice(0, 100)}`);
         return parts.join('\n\n').slice(0, 3800);
       } catch (e) {
         return `搜索「${type}」失败${explainCommunityError(e)}`;
@@ -923,7 +1693,7 @@ export function createToolRunner({
                 const u = got?.user || got;
                 const bits = [];
                 if (u?.username) bits.push(`@${u.username}`);
-                if (u?.account_level != null) bits.push(`Lv.${u.account_level}`);
+                if (u?.account_level != null) bits.push(`账号等级Lv.${u.account_level}`);
                 if (u?.ccw_name || u?.ccw_student_oid) bits.push(`CCW：${u.ccw_name || u.ccw_student_oid}`);
                 if (u?.bio) bits.push(`简介：${String(u.bio).slice(0, 30)}`);
                 if (bits.length) extra = `（${bits.join('，')}）`;
@@ -995,7 +1765,8 @@ export function createToolRunner({
           };
           putIf(o, '用户名', u.username);
           putIf(o, '头衔', m.title);
-          putIf(o, '等级', m.level);
+          putIf(o, '群等级', m.level);
+          putIf(o, '账号等级', u.account_level);
           putIf(o, 'CCW号', u.ccw_student_oid);
           putIf(o, 'CCW粉丝', u.ccw_follower_count);
           putIf(o, '简介', u.bio ? String(u.bio).slice(0, 30) : undefined);
@@ -1100,6 +1871,109 @@ export function createToolRunner({
         const r = await ctx.recallMessage(id);
         if (typeof r === 'string') return r;
         return id ? `已撤回消息 #${id}` : '已撤回最近发出的消息';
+      } catch (e) {
+        return `Error: ${e.message}`;
+      }
+    },
+  });
+
+  /** :[>quote —— 发一条带引用的消息（引用指定消息的原话或刚回复的那条） */
+  tools.set('quote', {
+    description: '发一条引用回复：引用某条消息并说一句话。格式 :[>quote消息ID 内容（消息ID 来自记录里的 #数字；不写ID = 引用你正在回的那条）。例：:[>quote1648674 我同意。只在需要明确回应某句话时用；普通回复不需要引用。',
+    run: async (arg, ctx = {}) => {
+      if (typeof ctx.quoteMessage !== 'function') return 'Error: 缺少会话上下文';
+      const raw = String(arg || '').trim();
+      if (!raw) return 'Error: 格式 :[>quote消息ID 内容';
+      const m = raw.match(/^(?:#?)(\d+)\s+([\s\S]+)$/);
+      const messageId = m ? Number(m[1]) : undefined;
+      const content = (m ? m[2] : raw).trim();
+      if (!content) return 'Error: 格式 :[>quote消息ID 内容（要写引用后说的话）';
+      try {
+        const r = await ctx.quoteMessage(messageId, content);
+        return r || `已发出引用回复（消息 #${messageId ?? '当前'}）`;
+      } catch (e) {
+        return `Error: ${e.message}`;
+      }
+    },
+  });
+
+  /** :[>unreact —— 取消自己给某条消息点的表情回应（Bot API DELETE reactions/{emoji}） */
+  tools.set('unreact', {
+    description: '取消自己给某条消息点的表情回应（不是切换，没有就忽略）。格式 :[>unreact消息ID 表情（表情留空=👍）。消息ID 是 # 后面的长数字。',
+    run: async (arg, ctx = {}) => {
+      if (typeof ctx.deleteReaction !== 'function') return 'Error: 当前驱动不支持取消回应';
+      const parts = String(arg || '').trim().split(/\s+/);
+      const messageId = Number(parts[0]);
+      const emoji = (parts[1] && parts[1].length <= 8 && !/^[<:]/.test(parts[1])) ? parts[1] : '👍';
+      if (!Number.isFinite(messageId) || messageId <= 0) return 'Error: 格式 :[>unreact消息ID 表情';
+      try {
+        await ctx.deleteReaction(messageId, emoji);
+        return `已取消 ${emoji}（消息 #${messageId}）`;
+      } catch (e) {
+        return `Error: ${e.message}`;
+      }
+    },
+  });
+
+  /**
+   * :[>edit —— 修改机器人自己消息里的按钮状态（Bot API 唯一支持的消息内容修改入口：
+   * PATCH /bot-api/conversations/{cid}/messages/{mid}/components/{cid}）
+   * 机器人不能用这个改文本/删别人的消息；改文本只能 recall 后重发。
+   */
+  tools.set('edit', {
+    description: '修改你自己发过的消息里的按钮状态（仅 Bot API 支持：改文案/样式/禁用；不能改普通文本，文本说错了用 :[>recall撤回重发）。格式 :[>edit消息ID 按钮ID label=新文案 variant=success|danger|warning|primary|default disabled=true border_color=#RRGGBB text_color=#RRGGBB background_color=#RRGGBB [user=用户ID]（加 user= 表示只对该用户单独更新）。例：:[>edit1648000 checkin label=已签到 disabled=true variant=success。只改你自己发的、带 <button id="..."> 的消息。',
+    run: async (arg, ctx = {}) => {
+      if (typeof ctx.updateComponent !== 'function') return 'Error: 当前驱动不支持更新按钮';
+      const raw = String(arg || '').trim();
+      const parts = raw.split(/\s+/);
+      const messageId = Number(parts[0]);
+      const componentId = parts[1];
+      if (!Number.isFinite(messageId) || messageId <= 0 || !componentId) {
+        return 'Error: 格式 :[>edit消息ID 按钮ID label=新文案 disabled=true variant=success（只支持修改机器人自己消息里的按钮）';
+      }
+      const patch = {};
+      for (const kv of parts.slice(2)) {
+        const m = kv.match(/^([a-z_]+)=(.*)$/i);
+        if (!m) continue;
+        const k = m[1].toLowerCase();
+        let v = m[2];
+        if (k === 'disabled') v = /^(true|1|yes|on)$/i.test(v);
+        else if (k === 'scope') v = v === 'user' ? 'user' : 'global';
+        else if (k === 'user' || k === 'user_id') { patch.scope = 'user'; v = Number(v); }
+        else if (/color$/i.test(k)) { /* keep */ } else if (!['label', 'variant'].includes(k)) continue;
+        patch[k === 'user' || k === 'user_id' ? 'user_id' : k] = v;
+      }
+      if (!Object.keys(patch).length) return 'Error: 至少给一个要改的字段，如 label=已签到 disabled=true variant=success';
+      try {
+        const r = await ctx.updateComponent(messageId, componentId, patch);
+        return `已更新消息 #${messageId} 的按钮 ${componentId}${r?.scope === 'user' ? '（仅对该用户）' : ''}`;
+      } catch (e) {
+        const msg = String(e.message || e);
+        if (/404|not found|不存在/i.test(msg)) return `Error: 修改失败：只能修改你自己发过的消息里的按钮（${msg.slice(0, 120)}）。文本内容 Bot API 不支持编辑，需用 :[>recall撤回后重发。`;
+        return `Error: ${msg}`;
+      }
+    },
+  });
+
+  /** :[>message —— 查单条消息详情（Bot API 拉取；群聊上下文搜索用 :[>search消息） */
+  tools.set('message', {
+    description: '按消息ID 查看某条消息的详情（发送者、时间、内容/引用/红包等）。格式 :[>message消息ID。消息ID 是聊天记录里 # 后面的长数字。',
+    run: async (arg, ctx = {}) => {
+      if (typeof ctx.getMessage !== 'function') return 'Error: 缺少会话上下文';
+      const id = String(arg || '').match(/\d+/)?.[0];
+      if (!id) return 'Error: 格式 :[>message消息ID';
+      try {
+        const m = await ctx.getMessage(Number(id));
+        if (!m) return `（没有找到消息 #${id}，可能已撤回或不在本群）`;
+        return JSON.stringify({
+          id: m.id,
+          发送者: m.sender_display_name || m.sender?.nickname || `用户${m.sender_id ?? '?'}`,
+          发送者ID: m.sender_id,
+          群等级: m.sender_level ?? undefined,
+          内容: humanizeMessageContent(m),
+          时间: m.created_at,
+          引用: m.metadata?.quote?.preview ? String(m.metadata.quote.preview).slice(0, 120) : undefined,
+        });
       } catch (e) {
         return `Error: ${e.message}`;
       }

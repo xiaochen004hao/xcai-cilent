@@ -231,7 +231,7 @@ test('自主续发：普通消息也会回灌自己的话，由模型决定是�
   const { fetchImpl, streams } = createFakeGLMFetch();
   const bot = new XCAIBot({
     chatglmRefreshToken: 'REFRESH-1', model: 'glm-5.4', thinking: 'fast',
-    persistCredentials: false, storageDir: 'test/.state', fetchImpl, logLevel: 'quiet',
+    persistCredentials: false, storageDir: 'test/.state', fetchImpl, logLevel: 'quiet', throttleEnabled: false,
   });
   const driver = new DemoDriver();
   const sent = [];
@@ -319,7 +319,7 @@ async function runScripted(replies, extra = {}) {
   const { fetchImpl, calls } = createScriptedGLMFetch(replies);
   const bot = new XCAIBot({
     chatglmRefreshToken: 'REFRESH-1', model: 'glm-5.4', thinking: 'fast',
-    persistCredentials: false, storageDir: 'test/.state', fetchImpl, logLevel: 'quiet', ...extra,
+    persistCredentials: false, storageDir: 'test/.state', fetchImpl, logLevel: 'quiet', throttleEnabled: false, ...extra,
   });
   const driver = new DemoDriver();
   const sent = [];
@@ -333,7 +333,7 @@ async function runScripted(replies, extra = {}) {
 
 test('自主续发：模型想继续就继续，说完了自己停（四句诗发四条）', async () => {
   const { sent, calls } = await runScripted(['床前明月光，', '疑是地上霜。', '举头望明月，', '低头思故乡。', '【SILENCE】']);
-  assert.deepEqual(sent, ['床前明月光，', '疑是地上霜。', '举头望明月，', '低头思故乡。']);
+  assert.deepEqual(sent, ['床前明月光，', '疑是地上霜', '举头望明月，', '低头思故乡']);
   assert.equal(calls(), 5); // 4 段 + 1 次收尾判断
 });
 

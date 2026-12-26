@@ -25,7 +25,7 @@ import { recentLogs, subscribeLogs, preview } from './logger.js';
 import { mergeStates } from './statesync.js';
 import { humanizeMessageContent } from './format.js';
 import {
-  AMD_CATALOG, AMD_DEFAULT_MODEL, AMD_FALLBACK_MODEL, AMD_DEFAULT_BASE,
+  AMD_CATALOG, AMD_DEFAULT_MODEL, AMD_FALLBACK_CHAIN, AMD_DEFAULT_BASE,
   PROVIDERS, PROVIDER_IDS, providerLabel, providerDescriptor, normalizeProviderId,
   isAutoFallbackProvider, isWebProvider,
 } from './providers.js';
@@ -293,7 +293,7 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
     const mainProv = normalizeProviderId(bot.mainProvider || c.mainProvider, { fallback: 'amd' });
     const amdModel = String(c.model || AMD_DEFAULT_MODEL);
     const fbConfigured = (Array.isArray(c.amdFallbackModels) && c.amdFallbackModels.length)
-      ? c.amdFallbackModels : [AMD_FALLBACK_MODEL];
+      ? c.amdFallbackModels : [...AMD_FALLBACK_CHAIN];
     const out = [];
 
     out.push({
@@ -315,7 +315,7 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
       description: '跟随配置页里的全局主通道与主模型；修改全局模型后该群自动切换',
     });
 
-    // AMD 模型：本轮目录只有 DeepSeek-V4.1-Flash（默认）与 GLM-5.3-Flash（自动降级）；
+    // AMD 模型：目录为 GLM-5.3-Flash（默认主模型）+ DeepSeek-V4.1-Flash / Hy4.1-flash（自动降级链）；
     // 若配置里写了目录外的 AMD 模型也一并展示（避免当前选择不可见）
     const amdEntries = [...AMD_CATALOG];
     for (const m of [amdModel, ...fbConfigured]) {
@@ -323,7 +323,7 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
     }
     for (const m of amdEntries) {
       const isMain = m === amdModel;
-      const isFb = !isMain && (fbConfigured.includes(m) || m === AMD_FALLBACK_MODEL);
+      const isFb = !isMain && (fbConfigured.includes(m) || AMD_FALLBACK_CHAIN.includes(m));
       const tags = [];
       if (isMain) tags.push('默认');
       if (isFb) tags.push('自动降级');
@@ -444,7 +444,7 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
         models: [...bot.fallback.models], lastModelUsed: bot.fallback.lastModelUsed || '',
       } : {
         enabled: false, available: false, provider: 'amd',
-        models: (Array.isArray(c.amdFallbackModels) ? c.amdFallbackModels : [AMD_FALLBACK_MODEL])
+        models: (Array.isArray(c.amdFallbackModels) ? c.amdFallbackModels : [...AMD_FALLBACK_CHAIN])
           .filter((m) => !(mainProv === 'amd' && m === (c.model || AMD_DEFAULT_MODEL))),
       },
       limiter: limiterSnapshot(),
@@ -466,7 +466,7 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
     const totals = aggregateStats(stats);
     const limiter = limiterSnapshot();
     const fbConfigured = (Array.isArray(c.amdFallbackModels) && c.amdFallbackModels.length)
-      ? [...c.amdFallbackModels] : [AMD_FALLBACK_MODEL];
+      ? [...c.amdFallbackModels] : [...AMD_FALLBACK_CHAIN];
     const fb = bot.fallback ? {
       enabled: true,
       available: Boolean(bot.fallback.available),
@@ -1122,6 +1122,8 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
           content,
           type: body?.type || 'text',
           created_at: now.toISOString(),
+          // 控制台模拟发言是人工测试：跳过低活跃群的节流闸门，保证即点即测
+          _consoleInject: true,
         };
         log('info', `控制台注入模拟消息 · 群${cid} · ${name}：${preview(content, 80)}`);
         // 异步触发，不等 AI 回复（避免 HTTP 长时间挂起）

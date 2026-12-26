@@ -32,8 +32,8 @@ export function parseRetryAfterMs({ retryAfterHeader = '', bodyText = '', now = 
 }
 
 const defaultSleep = (ms) => new Promise((resolve) => {
-  const t = setTimeout(resolve, Math.max(0, ms));
-  t.unref?.();
+  // 不能 unref：限流间隔/暂停是在请求链路里 await 的等待，定时器不保持事件循环会让等待悬空
+  setTimeout(resolve, Math.max(0, ms));
 });
 
 export class ApiLimiter {

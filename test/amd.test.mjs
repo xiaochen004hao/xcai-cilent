@@ -13,7 +13,7 @@ import { ApiLimiter } from '../src/api-limiter.js';
 import { XCAIBot } from '../src/bot.js';
 import { createConsoleServer } from '../src/console.js';
 import {
-  AMD_DEFAULT_MODEL, AMD_FALLBACK_MODEL, AMD_DEFAULT_BASE,
+  AMD_DEFAULT_MODEL, AMD_FALLBACK_MODEL, AMD_FALLBACK_CHAIN, AMD_DEFAULT_BASE, AMD_CATALOG,
   normalizeProviderId, isAutoFallbackProvider, providerSupportsVision, providerHasBuiltinNetworking,
 } from '../src/providers.js';
 
@@ -74,8 +74,10 @@ test('提供方注册表：只有 amd 允许自动降级；旧 zai/hy4 别名只
     assert.equal(normalizeProviderId(x), 'amd', `${x} → amd`);
     assert.equal(normalizeMainProvider(x), 'amd', `${x} → amd`);
   }
-  assert.equal(AMD_DEFAULT_MODEL, 'DeepSeek-V4.1-Flash');
-  assert.equal(AMD_FALLBACK_MODEL, 'GLM-5.3-Flash');
+  assert.equal(AMD_DEFAULT_MODEL, 'GLM-5.3-Flash');
+  assert.equal(AMD_FALLBACK_MODEL, 'DeepSeek-V4.1-Flash');
+  assert.deepEqual(AMD_FALLBACK_CHAIN, ['DeepSeek-V4.1-Flash', 'Hy4.1-flash']);
+  assert.deepEqual(AMD_CATALOG, ['GLM-5.3-Flash', 'DeepSeek-V4.1-Flash', 'Hy4.1-flash']);
   assert.equal(AMD_DEFAULT_BASE, 'https://developer.amd.com.cn/radeon/api/v1');
 });
 
@@ -119,7 +121,7 @@ test('extractApiErrorDetail：解析 AMD 错误格式 {detail:{error:{message,ty
 });
 
 // ------------------------------------------------------------------ OpenAICompatClient（AMD）
-test('OpenAICompatClient：默认 base=AMD 官方地址，DeepSeek fast 不传 reasoning 参数，裸 Bearer 鉴权', async () => {
+test('OpenAICompatClient：默认 base=AMD 官方地址，GLM fast=low；DeepSeek fast 不传 reasoning 参数，裸 Bearer 鉴权', async () => {
   const calls = [];
   const c = new OpenAICompatClient({
     apiKey: 'AMD-KEY', models: [AMD_DEFAULT_MODEL],
@@ -132,33 +134,43 @@ test('OpenAICompatClient：默认 base=AMD 官方地址，DeepSeek fast 不传 r
   assert.equal(out, '正文');
   assert.equal(calls[0].url, 'https://developer.amd.com.cn/radeon/api/v1/chat/completions');
   assert.equal(calls[0].headers.Authorization, 'Bearer AMD-KEY');
-  assert.equal(calls[0].body.model, 'DeepSeek-V4.1-Flash');
+  assert.equal(calls[0].body.model, 'GLM-5.3-Flash', '默认模型改为 GLM-5.3-Flash');
   assert.equal(calls[0].body.stream, false);
-  assert.equal('reasoning_effort' in calls[0].body, false, 'DeepSeek fast 不传 reasoning_effort');
+  assert.equal(calls[0].body.reasoning_effort, 'low', 'GLM-5.3-Flash fast=low');
   assert.equal('thinking' in calls[0].body, false, '不再发送旧版 thinking.type');
-  assert.equal(c.lastModelUsed, 'DeepSeek-V4.1-Flash');
+  assert.equal(c.lastModelUsed, 'GLM-5.3-Flash');
   assert.equal(c.lastUsage.totalTokens, 15);
+  // DeepSeek-V4.1-Flash 的 fast 档不传 reasoning_effort
+  await c.chat([{ role: 'user', content: 'hi' }], { model: 'DeepSeek-V4.1-Flash', thinking: 'fast' });
+  assert.equal(calls[1].body.model, 'DeepSeek-V4.1-Flash');
+  assert.equal('reasoning_effort' in calls[1].body, false, 'DeepSeek fast 不传 reasoning_effort');
 });
 
-test('OpenAICompatClient：deep / max 与 GLM-5.3-Flash 的 reasoning_effort 映射正确', async () => {
+test('OpenAICompatClient：deep / max 与 GLM-5.3-Flash / DeepSeek / Hy4.1-flash 的 reasoning_effort 映射正确', async () => {
   const bodies = [];
   const c = new OpenAICompatClient({
     apiKey: 'K', base: 'https://amd.test/v1', models: [AMD_DEFAULT_MODEL, AMD_FALLBACK_MODEL],
     fetchImpl: async (_url, init) => { bodies.push(JSON.parse(init.body)); return okCompletion('ok'); },
   });
   await c.chat([{ role: 'user', content: 'hi' }], { thinking: 'deep' });
-  assert.equal(bodies[0].body?.model ?? bodies[0].model, 'DeepSeek-V4.1-Flash');
+  assert.equal(bodies[0].model, 'GLM-5.3-Flash');
   assert.equal(bodies[0].reasoning_effort, 'high');
   await c.chat([{ role: 'user', content: 'hi' }], { model: 'DeepSeek-V4.1-Flash', thinking: 'max' });
+  assert.equal(bodies[1].model, 'DeepSeek-V4.1-Flash');
   assert.equal(bodies[1].reasoning_effort, 'max');
   await c.chat([{ role: 'user', content: 'hi' }], { model: 'GLM-5.3-Flash', thinking: 'fast' });
   assert.equal(bodies[2].model, 'GLM-5.3-Flash');
   assert.equal(bodies[2].reasoning_effort, 'low');
   await c.chat([{ role: 'user', content: 'hi' }], { model: 'GLM-5.3-Flash', thinking: 'deep' });
   assert.equal(bodies[3].reasoning_effort, 'high');
+  await c.chat([{ role: 'user', content: 'hi' }], { model: 'Hy4.1-flash', thinking: 'fast' });
+  assert.equal(bodies[4].model, 'Hy4.1-flash');
+  assert.equal('reasoning_effort' in bodies[4], false, 'Hy4.1-flash fast 不传 reasoning_effort');
+  await c.chat([{ role: 'user', content: 'hi' }], { model: 'Hy4.1-flash', thinking: 'deep' });
+  assert.equal(bodies[5].reasoning_effort, 'high');
   // reasoningEffort 显式覆盖
   await c.chat([{ role: 'user', content: 'hi' }], { model: 'GLM-5.3-Flash', reasoningEffort: 'max' });
-  assert.equal(bodies[4].reasoning_effort, 'max');
+  assert.equal(bodies[6].reasoning_effort, 'max');
 });
 
 test('OpenAICompatClient：<think> 思考块剥离；思考占满预算时去掉 reasoning 重试一次', async () => {
@@ -312,11 +324,11 @@ test('OpenAICompatClient：带 images 时自动把图片内联到最后一条 us
 });
 
 // ------------------------------------------------------------------ AmdBackend
-test('createBackend / normalizeMainProvider：默认返回 AmdBackend（DeepSeek-V4.1-Flash），旧 hy4 别名同样走 AMD', () => {
+test('createBackend / normalizeMainProvider：默认返回 AmdBackend（GLM-5.3-Flash），旧 hy4 别名同样走 AMD', () => {
   const b = createBackend({ amdApiKey: 'K', thinking: 'fast' }, () => {});
   assert.ok(b instanceof AmdBackend);
   assert.equal(b.provider, 'amd');
-  assert.equal(b.model, 'DeepSeek-V4.1-Flash');
+  assert.equal(b.model, 'GLM-5.3-Flash');
   assert.equal(b.capabilities.vision, true);
   assert.equal(b.capabilities.builtinNetworking, false);
   const legacy = createBackend({ mainProvider: 'hy4', amdApiKey: 'K', thinking: 'fast' }, () => {});
@@ -427,7 +439,7 @@ test('AmdBackend：视觉图片以 image_url data URL 内联，dialog 里只留�
 });
 
 // ------------------------------------------------------------------ 配置
-test('配置：XCAI_AMD_* 进入 config，默认 DeepSeek-V4.1-Flash + 自动降级 GLM-5.3-Flash + thinking=fast', async () => {
+test('配置：XCAI_AMD_* 进入 config，默认 GLM-5.3-Flash + 降级链 DeepSeek-V4.1-Flash → Hy4.1-flash + thinking=fast', async () => {
   const { loadConfig } = await import('../src/config.js');
   const saved = {};
   const keys = ['XCAI_AMD_API_KEY', 'XCAI_AMD_BASE', 'XCAI_MODEL', 'XCAI_MAIN_PROVIDER', 'XCAI_THINKING', 'XCAI_AMD_FALLBACK_MODELS', 'XCAI_AMD_CONCURRENCY', 'XCAI_AMD_MIN_INTERVAL_MS', 'XCAI_AMD_MAX_RETRIES', 'XCAI_AMD_TIMEOUT', 'HY4_API_KEY', 'XCAI_HY4_BASE'];
@@ -435,9 +447,9 @@ test('配置：XCAI_AMD_* 进入 config，默认 DeepSeek-V4.1-Flash + 自动降
   try {
     const c = loadConfig();
     assert.equal(c.mainProvider, 'amd');
-    assert.equal(c.model, 'DeepSeek-V4.1-Flash');
+    assert.equal(c.model, 'GLM-5.3-Flash');
     assert.equal(c.thinking, 'fast');
-    assert.deepEqual(c.amdFallbackModels, ['GLM-5.3-Flash']);
+    assert.deepEqual(c.amdFallbackModels, ['DeepSeek-V4.1-Flash', 'Hy4.1-flash']);
     assert.equal(c.amdBase, 'https://developer.amd.com.cn/radeon/api/v1');
     assert.equal(c.amdConcurrency, 1);
     assert.equal(c.amdMinIntervalMs, 800);
@@ -572,7 +584,7 @@ test('Bot 主通道 AMD：默认 DeepSeek 回复、用量与观测数据入库�
   await bot.attachDriver(driver);
   assert.equal(bot.mainProvider, 'amd');
   assert.ok(bot.fallback, '配了 AMD Key 自动构建降级通道');
-  assert.deepEqual(bot.fallback.models, ['GLM-5.3-Flash']);
+  assert.deepEqual(bot.fallback.models, ['GLM-5.3-Flash', 'Hy4.1-flash']);
   assert.notEqual(bot.fallback.limiter, null);
   assert.equal(bot.fallback.limiter, bot.amdLimiter, '主模型与降级共享同一限流器');
 
@@ -630,7 +642,7 @@ test('Bot 主通道 AMD 限流 429 → 用同一 Key 的 GLM-5.3-Flash 自动降
   const driver = new FakeDriver();
   await bot.attachDriver(driver);
   assert.ok(bot.fallback, '应有 AMD 降级通道');
-  assert.deepEqual(bot.fallback.models, ['GLM-5.3-Flash']);
+  assert.deepEqual(bot.fallback.models, ['GLM-5.3-Flash', 'Hy4.1-flash']);
   bot.fallback._fetch = async (url, init = {}) => {
     const body = JSON.parse(init.body);
     calls.push({ url, body, fallback: true });
@@ -652,7 +664,7 @@ test('Bot 主通道 AMD 限流 429 → 用同一 Key 的 GLM-5.3-Flash 自动降
 });
 
 // ------------------------------------------------------------------ 控制台：AMD 模型目录 / 按群切换
-test('控制台：模型目录含 AMD 双模型（DeepSeek 默认 / GLM-5.3 自动降级）与网页通道（仅手动），可手动切换并落盘', async () => {
+test('控制台：模型目录含 AMD 三模型（GLM 默认 / DS→Hy4.1-flash 自动降级）与网页通道（仅手动），可手动切换并落盘', async () => {
   const dir = `test/.state/amd-console-${process.pid}-${Date.now()}`;
   const stateFile = path.join(dir, 'state.json');
   await rm(dir, { recursive: true, force: true });
@@ -676,7 +688,7 @@ test('控制台：模型目录含 AMD 双模型（DeepSeek 默认 / GLM-5.3 自�
   const driver = new FakeDriver();
   const bot = new XCAIBot({
     chatglmRefreshToken: 'REFRESH-1', mainProvider: 'amd', amdApiKey: 'AK', amdBase: 'https://amd.test/v1',
-    model: 'DeepSeek-V4.1-Flash', amdFallbackModels: ['GLM-5.3-Flash'], thinking: 'fast',
+    model: 'GLM-5.3-Flash', amdFallbackModels: ['DeepSeek-V4.1-Flash', 'Hy4.1-flash'], thinking: 'fast',
     persistCredentials: false, storageDir: 'test/.state', stateFile, fetchImpl: glmFetch,
     logLevel: 'quiet', batchMs: 0, stateSyncUrl: '',
   });
@@ -708,21 +720,23 @@ test('控制台：模型目录含 AMD 双模型（DeepSeek 默认 / GLM-5.3 自�
     const st = await call('/api/status');
     assert.equal(st.data.schema, 2);
     assert.equal(st.data.provider, 'amd');
-    assert.equal(st.data.model, 'DeepSeek-V4.1-Flash');
-    assert.equal(st.data.overview.main.model, 'DeepSeek-V4.1-Flash');
+    assert.equal(st.data.model, 'GLM-5.3-Flash');
+    assert.equal(st.data.overview.main.model, 'GLM-5.3-Flash');
     assert.ok(st.data.overview.limiter, '状态里带限流器快照');
     assert.ok(st.data.overview.amd.ready);
-    assert.deepEqual(st.data.overview.amd.fallbackModels, ['GLM-5.3-Flash']);
+    assert.deepEqual(st.data.overview.amd.fallbackModels, ['DeepSeek-V4.1-Flash', 'Hy4.1-flash']);
     assert.ok(st.data.fallback.enabled && st.data.fallback.available);
-    // 模型目录：AMD 双模型 + 网页通道仅手动
+    // 模型目录：AMD 三模型 + 网页通道仅手动
     const models = st.data.models;
     assert.ok(models.some((m) => m.key === 'auto|'));
     const ds = models.find((m) => m.key === 'amd|DeepSeek-V4.1-Flash');
     const glm = models.find((m) => m.key === 'amd|GLM-5.3-Flash');
-    assert.ok(ds && glm, 'AMD 目录应只有 DeepSeek-V4.1-Flash 与 GLM-5.3-Flash');
-    assert.equal(models.filter((m) => m.provider === 'amd').length, 2);
-    assert.ok(ds.tags.includes('默认'));
-    assert.ok(glm.tags.includes('自动降级'));
+    const hy = models.find((m) => m.key === 'amd|Hy4.1-flash');
+    assert.ok(ds && glm && hy, 'AMD 目录应含 GLM-5.3-Flash / DeepSeek-V4.1-Flash / Hy4.1-flash');
+    assert.equal(models.filter((m) => m.provider === 'amd').length, 3);
+    assert.ok(glm.tags.includes('默认'));
+    assert.ok(ds.tags.includes('自动降级'));
+    assert.ok(hy.tags.includes('自动降级'));
     assert.ok(!models.some((m) => m.provider === 'zai' || m.provider === 'hy4'), '旧提供方不再出现');
     const web = models.filter((m) => m.group === 'web');
     assert.ok(web.length >= 3);
@@ -735,18 +749,18 @@ test('控制台：模型目录含 AMD 双模型（DeepSeek 默认 / GLM-5.3 自�
     assert.equal(mr.status, 200);
     assert.equal(mr.data.models.length, models.length);
 
-    // 按群切到 GLM-5.3-Flash
-    const patch = await call('/api/sessions/gAmdC/settings', { method: 'PATCH', body: { provider: 'amd', model: 'GLM-5.3-Flash', thinking: 'deep' } });
+    // 按群切到 DeepSeek-V4.1-Flash（默认主模型是 GLM-5.3-Flash，切走再验证生效）
+    const patch = await call('/api/sessions/gAmdC/settings', { method: 'PATCH', body: { provider: 'amd', model: 'DeepSeek-V4.1-Flash', thinking: 'deep' } });
     assert.equal(patch.status, 200);
     assert.equal(patch.data.effective.provider, 'amd');
-    assert.equal(patch.data.effective.model, 'GLM-5.3-Flash');
+    assert.equal(patch.data.effective.model, 'DeepSeek-V4.1-Flash');
     assert.equal(patch.data.effective.thinking, 'deep');
     const saved = JSON.parse(await readFile(stateFile, 'utf8'));
     assert.equal(saved.groupSettings.gAmdC.provider, 'amd');
-    assert.equal(saved.groupSettings.gAmdC.model, 'GLM-5.3-Flash');
+    assert.equal(saved.groupSettings.gAmdC.model, 'DeepSeek-V4.1-Flash');
     const s = bot.getSession('gAmdC');
     assert.equal(s.backend.provider, 'amd');
-    assert.equal(s.backend.model, 'GLM-5.3-Flash');
+    assert.equal(s.backend.model, 'DeepSeek-V4.1-Flash');
     // 群信息/成员接口 + 群资料缓存
     const info = await call('/api/sessions/gAmdC/info');
     assert.equal(info.status, 200);
@@ -823,4 +837,120 @@ test('控制台：AMD 模型连通性测试走 OpenAI 兼容接口并返回延�
     await rc.close();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+// ------------------------------------------------------------------ capacity 429（模型满载）与粘性降级窗口
+test('OpenAICompatClient：429 "at capacity" 归为 capacity（不重试、不暂停限流器），候选链立刻换下一个模型', async () => {
+  const limiter = new ApiLimiter({ key: 'amd', minIntervalMs: 0, maxRetries: 2 });
+  let sleeps = 0;
+  let calls = 0;
+  const c = new OpenAICompatClient({
+    apiKey: 'K', base: 'https://amd.test/v1', models: [AMD_DEFAULT_MODEL], limiter, maxRetries: 3, maxRateLimitWaitMs: 5000,
+    sleep: async () => { sleeps += 1; },
+    fetchImpl: async () => {
+      calls += 1;
+      return json({ detail: { error: { message: `Model '${AMD_DEFAULT_MODEL}' is at capacity; you can also use another model` } } }, 429);
+    },
+  });
+  await assert.rejects(() => c.chat([{ role: 'user', content: 'hi' }]), (e) => {
+    assert.equal(e.code, 'capacity');
+    assert.equal(e.status, 429);
+    assert.match(e.message, /at capacity/);
+    return true;
+  });
+  assert.equal(calls, 1, 'capacity 不应重试同一模型');
+  assert.equal(c.lastAttempts, 1);
+  assert.equal(sleeps, 0, 'capacity 不应睡退避');
+  assert.equal(limiter.pauseRemainingMs(), 0, 'capacity 是模型满载不是限流，不暂停共享限流器');
+  // 普通限流仍走 rate_limit（保留原有退避语义）
+  const cRate = new OpenAICompatClient({
+    apiKey: 'K', base: 'https://amd.test/v1', models: [AMD_DEFAULT_MODEL], maxRetries: 0,
+    fetchImpl: async () => json({ detail: { error: { message: 'Too many requests, retry in 10 seconds' } } }, 429),
+  });
+  await assert.rejects(() => cRate.chat([{ role: 'user', content: 'hi' }]), (e) => e.code === 'rate_limit' && e.retryAfterMs === 10000);
+
+  // 多候选模型（降级客户端）：第一个容量满载 → 立刻换下一个候选，不重试、不等待
+  const seen = [];
+  const c2 = new OpenAICompatClient({
+    apiKey: 'K', base: 'https://amd.test/v1', models: [AMD_DEFAULT_MODEL, AMD_FALLBACK_MODEL], maxRetries: 2,
+    sleep: async () => { throw new Error('不该睡退避'); },
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      seen.push(body.model);
+      if (body.model === AMD_DEFAULT_MODEL) {
+        return json({ detail: { error: { message: `Model '${body.model}' is at capacity; you can also use another model` } } }, 429);
+      }
+      return okCompletion('换到 GLM 了');
+    },
+  });
+  assert.equal(await c2.chat([{ role: 'user', content: 'hi' }]), '换到 GLM 了');
+  assert.deepEqual(seen, [AMD_DEFAULT_MODEL, AMD_FALLBACK_MODEL]);
+  assert.equal(c2.lastModelUsed, AMD_FALLBACK_MODEL);
+});
+
+test('Bot 降级粘性窗口：主模型 at capacity 立刻降级；窗口内后续轮直接走降级不撞主模型；到期后回到主模型', async () => {
+  const dir = `test/.state/amd-sticky-${process.pid}-${Date.now()}`;
+  const stateFile = path.join(dir, 'state.json');
+  await rm(dir, { recursive: true, force: true });
+  let mainCalls = 0;
+  let fbCalls = 0;
+  let mainHealthy = false;
+  const amdFetch = async (url, init = {}) => {
+    const body = JSON.parse(init.body);
+    if (body.model === AMD_DEFAULT_MODEL) {
+      mainCalls += 1;
+      if (!mainHealthy) {
+        return json({ detail: { error: { message: `Model '${AMD_DEFAULT_MODEL}' is at capacity; you can also use another model` } } }, 429);
+      }
+      return okCompletion('主模型答复');
+    }
+    fbCalls += 1;
+    return okCompletion('降级答复');
+  };
+  const bot = new XCAIBot({
+    mainProvider: 'amd', amdApiKey: 'AK', amdBase: 'https://amd.test/v1', model: AMD_DEFAULT_MODEL,
+    amdFallbackModels: [AMD_FALLBACK_MODEL], thinking: 'fast',
+    amdConcurrency: 1, amdMinIntervalMs: 0, amdMaxRetries: 2, amdFallbackStickyMs: 80,
+    persistCredentials: false, storageDir: 'test/.state', stateFile, fetchImpl: amdFetch,
+    logLevel: 'quiet', batchMs: 0, stateSyncUrl: '',
+  });
+  const driver = new FakeDriver();
+  await bot.attachDriver(driver);
+
+  // 第 1 条消息：主模型 at capacity → 不重试、不睡退避 → 立刻降级 GLM
+  await bot.handleEvent('message.created', { id: '1', conversation_id: 'gSticky', sender_id: 5, sender_display_name: '小明', content: '@XCAI 在吗' });
+  const s = bot.sessions.get('gSticky');
+  assert.equal(s.lastFallback, true);
+  assert.equal(s.lastModelUsed, AMD_FALLBACK_MODEL);
+  assert.equal(mainCalls, 1, 'capacity 只撞主模型 1 次（不重试）');
+  assert.ok(fbCalls >= 1);
+  assert.ok(driver.sent.some((x) => x.content === '降级答复'));
+  assert.ok(s._preferFallbackUntil > Date.now(), '降级成功后应打开粘性窗口');
+
+  // 第 2 条消息（窗口内）：直接走降级，主模型调用数不再增加
+  const [mainBefore, fbBefore] = [mainCalls, fbCalls];
+  await bot.handleEvent('message.created', { id: '2', conversation_id: 'gSticky', sender_id: 5, sender_display_name: '小明', content: '@XCAI 再问一句' });
+  assert.equal(mainCalls, mainBefore, '粘性窗口内不再请求主模型');
+  assert.ok(fbCalls > fbBefore, '窗口内继续由降级模型回复');
+
+  // 窗口到期 + 主模型恢复 → 重新优先主模型，成功后关闭粘性窗口
+  mainHealthy = true;
+  await sleep(120);
+  await bot.handleEvent('message.created', { id: '3', conversation_id: 'gSticky', sender_id: 5, sender_display_name: '小明', content: '@XCAI 现在呢' });
+  assert.ok(mainCalls > mainBefore, '窗口到期后重新尝试主模型');
+  assert.ok(driver.sent.some((x) => x.content === '主模型答复'));
+  assert.equal(s.lastFallback, false);
+  assert.equal(s._preferFallbackUntil, 0, '主模型恢复后关闭粘性窗口');
+  await rm(dir, { recursive: true, force: true });
+});
+
+test('noteFallbackExchange：降级回复是工具调用/沉默时不记进补记（不污染主模型上下文）', async () => {
+  const b = new AmdBackend({ name: 'XCAI', amdApiKey: 'K', model: AMD_DEFAULT_MODEL, persistCredentials: false }, () => {});
+  b.noteFallbackExchange('群友说：看看组队', ':[>search组队美术');
+  b.noteFallbackExchange('群友说：你好', '【SILENCE】');
+  b.noteFallbackExchange('群友说：你好', '   ');
+  assert.equal(b.fallbackLog.length, 0, '工具调用/沉默/空回复不算降级回答');
+  b.noteFallbackExchange('群友说：你好', ' 在的 ');
+  assert.equal(b.fallbackLog.length, 1);
+  assert.equal(b.fallbackLog[0].reply, '在的');
 });

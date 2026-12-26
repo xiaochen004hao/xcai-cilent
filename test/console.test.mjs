@@ -509,6 +509,41 @@ test('GitHubGistStore：401 给明确权限提示；gist 被删（PATCH 404）�
   assert.equal(r.id, 'g-new', '旧 gist 被删后重建并更新 id');
 });
 
+test('GitHubGistStore：瞬断自动重试一次、网络错误带出底层原因码；403 配额限流单独提示恢复时间', async () => {
+  let calls = 0;
+  const flaky = new GitHubGistStore({
+    token: 't', gistId: 'g1', retryDelayMs: 1,
+    fetchImpl: async () => {
+      calls += 1;
+      if (calls === 1) {
+        const e = new TypeError('fetch failed');
+        e.cause = Object.assign(new Error('getaddrinfo ENOTFOUND api.github.com'), { code: 'ENOTFOUND' });
+        throw e;
+      }
+      return json({ id: 'g1', files: { 'xcai-state.json': { content: '{"lastIds":{"g":1}}' } } });
+    },
+  });
+  const got = await flaky.pull();
+  assert.equal(calls, 2, '瞬断会先退避重试一次');
+  assert.equal(got.lastIds.g, 1);
+
+  const dead = new GitHubGistStore({
+    token: 't', gistId: 'g1', retries: 0,
+    fetchImpl: async () => { const e = new TypeError('fetch failed'); e.cause = { code: 'ECONNRESET' }; throw e; },
+  });
+  await assert.rejects(() => dead.pull(), /GitHub 同步网络错误: fetch failed（ECONNRESET）/);
+
+  const reset = Math.floor(Date.now() / 1000) + 1800;
+  const limited = new GitHubGistStore({
+    token: 't', gistId: 'g1',
+    fetchImpl: async () => new Response(JSON.stringify({ message: 'API rate limit exceeded for user' }), {
+      status: 403,
+      headers: { 'Content-Type': 'application/json', 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(reset) },
+    }),
+  });
+  await assert.rejects(() => limited.pull(), /GitHub 接口限流 HTTP 403.*恢复时间/);
+});
+
 test('启动时 GitHub Gist 同步：拉取远端合并 + 首次推送本地状态（无需本机公网端口）', async () => {
   const stateFile = 'test/.state/console-gh-startup.json';
   await rm(stateFile, { force: true });

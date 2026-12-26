@@ -168,14 +168,16 @@ test('AST 守卫：运行期/前端代码不含旧提供方字样（迁移别名
     path.normalize('src/statesync.js'),
     path.normalize('src/statesync.js'),
   ]);
+  // 新 AMD 模型 Hy4.1-flash 名字里带 Hy4，检查旧提供方字样前先把它剔掉
+  const stripNewModels = (t) => t.replace(/Hy4\.1-flash/gi, '');
   for (const f of files) {
     if (allowed.has(path.normalize(f))) continue;
-    const text = await readFile(f, 'utf8');
+    const text = stripNewModels(await readFile(f, 'utf8'));
     assert.doesNotMatch(text, /\b(zai|hy4|ZaiBackend|Hy4Backend|OpenAICompatBackend)\b/i, `${f} 不应残留旧提供方字样`);
   }
   // 控制台 UI 与 API 层尤其不能出现
   for (const f of ['src/console.js', 'src/console-ui/app.js', 'src/console-ui/index.html', 'src/cli.js', 'src/config-schema.js', 'src/group-profiles.js', 'src/openai-compat.js', 'src/api-limiter.js']) {
-    const text = await readFile(f, 'utf8');
+    const text = stripNewModels(await readFile(f, 'utf8'));
     assert.doesNotMatch(text, /zai|hy4|Z\.AI/i, `${f} 不应出现旧提供方字样`);
   }
 });
@@ -209,21 +211,21 @@ test('状态迁移：旧版 state 文件加载时自动转 schemaVersion 2；sta
   await bot.attachDriver(new FakeDriver());
   assert.equal(bot.state.schemaVersion, 2);
   assert.equal(bot.state.sessions.gOld.aiProvider, 'amd');
-  assert.equal(bot.state.sessions.gOld.aiModel, 'DeepSeek-V4.1-Flash');
+  assert.equal(bot.state.sessions.gOld.aiModel, 'GLM-5.3-Flash');
   assert.equal(bot.state.sessions.gOld.platformSessions['hy4|Hy4-flash'], undefined);
   assert.equal(bot.state.sessions.gOld.platformSessions['chatglm|glm-5.4'].conversationId, 'G1');
   assert.equal(bot.getGroupSettings('gOld').provider, 'amd');
-  assert.equal(bot.getGroupSettings('gOld').model, 'DeepSeek-V4.1-Flash');
+  assert.equal(bot.getGroupSettings('gOld').model, 'GLM-5.3-Flash');
   assert.equal(bot.getGroupSettings('gOld').thinking, 'deep', '思考档位保留');
   const eff = bot.resolveGroupConfig('gOld');
   assert.equal(eff.provider, 'amd');
-  assert.equal(eff.model, 'DeepSeek-V4.1-Flash');
+  assert.equal(eff.model, 'GLM-5.3-Flash');
   assert.equal(eff.thinking, 'deep');
   await bot.saveState();
   const saved = JSON.parse(await readFile(stateFile, 'utf8'));
   assert.equal(saved.schemaVersion, SCHEMA_VERSION);
   assert.equal(saved.sessions.gOld.aiProvider, 'amd');
-  assert.equal(saved.sessions.gOld.aiModel, 'DeepSeek-V4.1-Flash');
+  assert.equal(saved.sessions.gOld.aiModel, 'GLM-5.3-Flash');
 
   // 控制台手动导入旧 state（merge / replace）同样迁移
   const { rc, call } = await startConsole(bot);
@@ -235,7 +237,7 @@ test('状态迁移：旧版 state 文件加载时自动转 schemaVersion 2；sta
     assert.equal(imp.status, 200);
     assert.equal(imp.data.summary.schemaVersion, 2);
     assert.equal(bot.state.sessions.gImp.aiProvider, 'amd');
-    assert.equal(bot.state.sessions.gImp.aiModel, 'DeepSeek-V4.1-Flash');
+    assert.equal(bot.state.sessions.gImp.aiModel, 'GLM-5.3-Flash');
     assert.equal(bot.state.sessions.gImp.platformSessions['zai|glm-4.7-flash'], undefined);
     const rep = await call('/api/state/import', { method: 'POST', body: { mode: 'replace', state: {
       sessions: { gRep: { aiProvider: 'hy4', aiModel: 'Hy4-flash' } },
@@ -243,7 +245,7 @@ test('状态迁移：旧版 state 文件加载时自动转 schemaVersion 2；sta
     assert.equal(rep.status, 200);
     assert.equal(rep.data.state.schemaVersion, 2);
     assert.equal(bot.state.sessions.gRep.aiProvider, 'amd');
-    assert.equal(bot.state.sessions.gRep.aiModel, 'DeepSeek-V4.1-Flash');
+    assert.equal(bot.state.sessions.gRep.aiModel, 'GLM-5.3-Flash');
   } finally {
     await rc.close();
     await rm(dir, { recursive: true, force: true });
@@ -276,7 +278,7 @@ test('loadConfig 隔离：NODE_TEST_CONTEXT 下 .env 里的 AMD/模型/主提供
   const parsed = JSON.parse(out.trim().split('\n').pop());
   assert.equal(parsed.key, '', '.env 里的 XCAI_AMD_API_KEY 不应进入测试');
   assert.equal(parsed.main, 'amd');
-  assert.equal(parsed.model, 'DeepSeek-V4.1-Flash');
+  assert.equal(parsed.model, 'GLM-5.3-Flash');
   assert.equal(parsed.thinking, 'fast');
-  assert.deepEqual(parsed.fb, ['GLM-5.3-Flash']);
+  assert.deepEqual(parsed.fb, ['DeepSeek-V4.1-Flash', 'Hy4.1-flash']);
 });

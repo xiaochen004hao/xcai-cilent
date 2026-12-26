@@ -245,6 +245,14 @@ export class GroupProfiles {
     };
   }
 
+  /** 彻底移除某群资料缓存（群删除/机器人被移出后调用） */
+  remove(id) {
+    const cid = String(id);
+    const had = this.map.delete(cid);
+    if (had) this._scheduleSave();
+    return had;
+  }
+
   /** 该会话当前是否处于不可用冷却期（控制台/refresh 跳过上游请求） */
   isUnavailableNow(id) {
     const now = Date.now();

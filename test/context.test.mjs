@@ -84,7 +84,7 @@ test('模型调用不存在的工具：判为"未定义"，并把完整工具清
   assert.equal(isUnknownToolResult('<未定义的工具“:[>retrieve{"q":[]}”>'), true);
   assert.equal(isUnknownToolResult('2026-12-12T19:00:00'), false);
 
-  const bot = quietBot({ batchMs: 0 });
+  const bot = quietBot({ batchMs: 0, throttleEnabled: false });
   bot.saveState = async () => {};
   const s = bot.getSession(9);
   s._ensureInitialized = async () => { s.initialized = true; };
@@ -253,7 +253,7 @@ test('<done/> 默认被框架忽略：标记剥掉，但照旧回声续接', asy
 
   await s._send('好了，就这样。<done/>');
   assert.equal(sent.length, 1);
-  assert.equal(sent[0], '好了，就这样。', '标记必须被去掉');
+  assert.equal(sent[0], '好了，就这样', '标记必须被去掉（段尾句号也按拟人化规则去掉）');
   assert.equal(s.pending.length, 1, '默认不听模型的：仍然排队回声');
 });
 

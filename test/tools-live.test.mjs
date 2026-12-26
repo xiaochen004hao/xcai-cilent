@@ -144,7 +144,7 @@ test('原生工具调用泄漏（DSML / tool_call / JSON）→ 转成 :[> 工具
   // 7) 端到端：模型吐出 DSML → Session 接住 → 执行 avatar → 头像发出
   const sent = [];
   const bot = new XCAIBot({
-    chatDriver: 'demo', botKey: 'B', logLevel: 'quiet', batchMs: 0,
+    chatDriver: 'demo', botKey: 'B', logLevel: 'quiet', batchMs: 0, throttleEnabled: false,
     mainProvider: 'amd', amdApiKey: 'k', amdBase: 'https://amd.test/v1', amdMinIntervalMs: 0,
     stateFile: 'test/.state/_native-call.json', stateSyncUrl: '',
     fetchImpl: async () => json({ choices: [{ message: { content: dsmlAvatar } }] }),

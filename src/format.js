@@ -109,7 +109,8 @@ export function convertNativeToolCalls(text = '') {
       sendimage: 'sendImage', sendsticker: 'sendSticker', react: 'react', recall: 'recall',
       mute: 'mute', kick: 'kick', review: 'review', thinking: 'thinking',
       gettime: 'getTime', time: 'getTime', getonlineusers: 'getOnlineUsers', online: 'getOnlineUsers',
-      runpython: 'runPython',
+      runpython: 'runPython', quote: 'quote', reply: 'quote', message: 'message', getmessage: 'message',
+      edit: 'edit', editbutton: 'edit', updatecomponent: 'edit', unreact: 'unreact', removereaction: 'unreact',
     };
     const mapped = alias[n] || String(raw || '').trim();
     return mapped;
@@ -126,6 +127,13 @@ export function convertNativeToolCalls(text = '') {
       const message = args.message ?? args.sender ?? args.from ?? '';
       if (!type && !kw && !message) return '';
       return `${type && !/[:：]/.test(String(kw || '')) ? `${type}:` : ''}${kw || message || ''}`.trim();
+    }
+    if (name === 'quote') return `${args.message_id ?? args.messageId ?? args.id ?? ''} ${args.content ?? args.message ?? args.text ?? ''}`.trim();
+    if (name === 'message') return String(args.message_id ?? args.messageId ?? args.id ?? '').trim();
+    if (name === 'unreact') return `${args.message_id ?? args.messageId ?? args.id ?? ''} ${args.emoji ?? args.reaction ?? ''}`.trim();
+    if (name === 'edit') {
+      const rest = entries.filter(([k]) => !['message_id', 'messageId', 'id', 'component_id', 'componentId'].includes(k)).map(([k, v]) => `${k}=${String(v)}`).join(' ');
+      return `${args.message_id ?? args.messageId ?? args.id ?? ''} ${args.component_id ?? args.componentId ?? args.component ?? ''} ${rest}`.trim();
     }
     if (name === 'avatar' || name === 'user' || name === 'ccw') {
       return String(args.name ?? args.nickname ?? args.user ?? args.user_id ?? args.id ?? args.query ?? args.keyword ?? args.text ?? '').trim();
@@ -198,6 +206,25 @@ export function convertNativeToolCalls(text = '') {
   return { text: s.trim(), converted, calls };
 }
 
+/**
+ * 去掉每个段落（换行分隔）末尾的「。」——真人在聊天里一段话结尾很少还加句号；
+ * 段落内部的句子正常保留「。」。跳过代码块、引用/表格/标题等 Markdown 结构行。
+ */
+export function stripParagraphEndingPeriods(text = '') {
+  const lines = String(text ?? '').replace(/\r\n/g, '\n').split('\n');
+  let inCode = false;
+  const out = lines.map((line) => {
+    const t = line.trim();
+    if (/^```/.test(t)) { inCode = !inCode; return line; }
+    if (inCode) return line;
+    if (/^\s{0,3}(?:[#>*+-]|\d+[.)]|\||---)/.test(line)) return line;
+    // 纯标签行（单独一行的 <markdown>/<button> 等）不动；`<quote .../> 正文。` 这种行仍要去句号
+    if (/^\s*<\/?(?:markdown|quote|at|img|button|link|sticker|audio|at_all)\b[^>]*>\s*$/i.test(line)) return line;
+    return line.replace(/。([ \t]*)$/, '$1');
+  });
+  return out.join('\n');
+}
+
 export function cleanOutgoingText(text = '') {
   let s = String(text ?? '');
   // 兜底：任何漏网的 DSML 调用文本都不许发到群里（正常情况下 Session 会先把它转成 :[> 工具调用）
@@ -216,6 +243,11 @@ export function cleanOutgoingText(text = '') {
   s = s.replace(/^(?:查了|我查了|搜了|我搜了|搜了下|我搜了下)[，,。.：:、]\s*/, '');
   s = s.replace(/^(?:根据搜索结果|据搜索结果|根据搜索|据搜索)[，,。.：:、\s]*/, '');
 
+  // 像 AI/客服的机械开头：只清理明显的“调用工具/查资料后汇报”口吻，不动正常内容
+  s = s.replace(/^(?:（?(?:根据|通过|经过)(?:搜索|查询|调用工具|工具)?(?:结果|信息|返回)?|工具(?:调用)?(?:返回|结果|显示)(?:了)?|我(?:刚刚?)?(?:调用了?工具|用了下工具|通过工具(?:查|搜)了?)(?:(?:查到|看到|发现|得到|搜到)了?)?|从(?:搜索结果|工具返回)(?:里|中)?看到)[）)]?[，,：:\s]*/, '');
+  s = s.replace(/^(?:我)?(?:帮你|给你)(?:查了|搜了|搜索了|查询了|查了一下)[，,：:\s]*/, '');
+  // 段落结尾的句号去掉（真人口吻）
+  s = stripParagraphEndingPeriods(s);
   // 角标删掉后常留下的"空格+标点"和连续空行
   s = s.replace(/[ \t]+([，。！？；：、,.!?;:])/g, '$1');
   s = s.replace(/[ \t]{2,}/g, ' ');
@@ -252,6 +284,10 @@ export function formatKukeMessage(text, options = {}) {
  * 直接丢给模型时它会当成乱码，甚至以为对方什么都没发（真实案例：发了一张梗图，
  * 模型回「发图或者把名字说出来」）。这里统一转成 `[图片: url]` 这类可读标记。
  */
+function stripQuoteStr(v) {
+  return String(v ?? '').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim().slice(0, 120);
+}
+
 export function humanizeMessageContent(event = {}) {
   const raw = String(event?.content ?? '');
   const meta = event?.metadata || {};
@@ -259,7 +295,30 @@ export function humanizeMessageContent(event = {}) {
   const extra = [];
 
   // 1) content 里的消息元素 → 可读标记（保留 URL，模型可以据此判断来源）
+  // 引用消息：客户端把被引用消息放在 metadata.quote 或 elements 的 quote attrs 里，
+  // 只给模型看 id 它没法回答"他引用的那句是什么"——这里把发送者+原文摘要一起带上。
+  const qEl = Array.isArray(meta.elements) ? meta.elements.find((el) => el?.type === 'quote') : null;
+  const q = (meta.quote && typeof meta.quote === 'object') ? meta.quote : (qEl?.attrs || null);
+  let quoteLabel = '';
+  if (q) {
+    const qid = q.message_id ?? q.messageId ?? q.id ?? null;
+    const qSender = stripQuoteStr(q.sender_name ?? q.senderName ?? q.name ?? q.sender?.nickname ?? '');
+    const qPreview = stripQuoteStr(q.preview ?? q.content ?? q.text ?? '');
+    const parts = ['引用'];
+    if (qid != null) parts.push(`#${qid}`);
+    let head = parts.join(' ');
+    if (qSender || qPreview) head += ` ${qSender ? `${qSender}：` : ''}${qPreview}`;
+    quoteLabel = `[${head}]`;
+  }
   let text = raw
+    .replace(/<quote\b([^>]*?)\/?>(?:\s*<\/quote>)?/gi, (m, attrs) => {
+      if (quoteLabel) return quoteLabel;
+      const id = /\bid="(\d+)"/i.exec(attrs)?.[1] || '';
+      const pv = /\bpreview="([^"]*)"/i.exec(attrs)?.[1] || '';
+      const sn = /\bsender_name="([^"]*)"/i.exec(attrs)?.[1] || '';
+      if (pv || sn) return `[引用${id ? ` #${id}` : ''}${sn ? ` ${sn}：` : ' '}${pv}]`;
+      return `[引用消息${id ? `#${id}` : ''}]`;
+    })
     .replace(/<img\b[^>]*?\bsrc="([^"]+)"[^>]*\/?>/gi, (_, src) => `[图片: ${src}]`)
     .replace(/<audio\b[^>]*?\bsrc="([^"]+)"[^>]*\/?>/gi, (_, src) => `[语音: ${src}]`)
     .replace(/<sticker\b[^>]*?\bsrc="([^"]+)"[^>]*\/?>/gi, (_, src) => `[表情包: ${src}]`)
@@ -270,7 +329,6 @@ export function humanizeMessageContent(event = {}) {
     })
     .replace(/<at_all\s*\/?>/gi, '@全体成员')
     .replace(/<at\b[^>]*\bid="(\d+)"[^>]*\/?>/gi, (_, id) => `@用户${id}`)
-    .replace(/<quote\b[^>]*\bid="(\d+)"[^>]*\/?>/gi, (_, id) => `[引用消息#${id}]`)
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<\/?markdown>/gi, '')
     .trim();
@@ -296,16 +354,32 @@ export function humanizeMessageContent(event = {}) {
     text = text ? `[${kind}] ${text}` : `[${kind}]`;
   }
 
-  // 4) 引用/文件等补充信息
-  if (meta.quote && meta.quote.id) extra.push(`引用消息#${meta.quote.id}`);
+  // 4) 标题引用/红包/文件等补充信息（引用放最前，模型才知道这句话在回谁）
+  if (quoteLabel && !text.includes(quoteLabel)) extra.push(quoteLabel);
+  if (type === 'red_packet' || meta.red_packet) {
+    const rp = meta.red_packet && typeof meta.red_packet === 'object' ? meta.red_packet : {};
+    const bits = ['红包'];
+    if (rp.kind === 'lucky') bits.push('拼手气');
+    if (rp.kind === 'normal') bits.push('普通');
+    if (rp.count != null) bits.push(`${rp.count}个`);
+    if (rp.id != null) bits.push(`红包ID:${rp.id}`);
+    if (rp.target_user_id != null) bits.push('专属红包');
+    if (rp.chain_text) bits.push(`口令:${rp.chain_text}`);
+    if (rp.voice_text) bits.push(`语音口令:${rp.voice_text}`);
+    const rpLabel = `[${bits.join(' ')}]`;
+    if (!text.includes('[红包]')) text = `${rpLabel} ${text}`.trim();
+    else text = `${rpLabel} ${text}`;
+  }
   if (meta.file?.name) extra.push(`文件「${meta.file.name}」`);
 
-  const merged = [text, ...extra].filter(Boolean).join(' ');
+  const merged = [...extra, text].filter(Boolean).join(' ');
 
-  // 5) MessageRead 的其余有用字段：头衔 / 等级 / 表情回应 / 精华 / 已撤回
+  // 5) MessageRead 的其余字段：头衔 / 表情回应 / 精华 / 已撤回
+  // 注意：群等级不再贴在正文末尾（容易和消息内容、表情回应混在一起），
+  // 改由 senderLevelTag() 放在发送者后面（`#id 昵称(#用户ID)[群等级:Lv.X]：内容`）；
+  // 没写发送者前缀的纯内容场景（预览、字段里的「内容」）就不带等级，避免污染正文。
   const bits = [];
   if (event.sender_title) bits.push(`头衔:${event.sender_title}`);
-  if (event.sender_level != null && event.sender_level !== '') bits.push(`Lv.${event.sender_level}`);
   if (Array.isArray(event.reactions) && event.reactions.length) {
     const rs = event.reactions
       .map((r) => `${r.emoji || r.reaction || r.name || '?'}×${r.count ?? (Array.isArray(r.users) ? r.users.length : 1)}`)
@@ -316,6 +390,14 @@ export function humanizeMessageContent(event = {}) {
   if (event.recalled_at) bits.push('已撤回');
   const out = bits.length ? `${merged} [${bits.join(' · ')}]` : merged;
   return out || '[空消息]';
+}
+
+/** 群等级标记（sender_level 是「本群等级」，不是全站账号等级 account_level）。
+ *  空/未提供 → ''；放到发送者后面，不放在消息末尾。 */
+export function senderLevelTag(event = {}) {
+  const lv = event?.sender_level;
+  if (lv == null || lv === '') return '';
+  return `[群等级:Lv.${lv}]`;
 }
 
 /** 判断这条消息里是否含媒体（模型看不到内容，只能知道"对方发了图"） */

@@ -2,11 +2,11 @@
 /**
  * XCAI 群聊机器人入口
  *
- *   node src/cli.js                        # 云端：KukeChat WebSocket + AMD GPU Cloud（DeepSeek-V4.1-Flash）
+ *   node src/cli.js                        # 云端：KukeChat WebSocket + AMD GPU Cloud（GLM-5.3-Flash）
  *   node src/cli.js --demo                 # 本地命令行模拟群聊
  *   node src/cli.js --demo "小明：@XCAI 你好"  # 本地一句话测试
  *
- * 默认主模型：AMD GPU Cloud DeepSeek-V4.1-Flash；限流/异常时同 Key 自动降级 GLM-5.3-Flash。
+ * 默认主模型：AMD GPU Cloud GLM-5.3-Flash；限流/异常时同 Key 自动降级 DeepSeek-V4.1-Flash → Hy4.1-flash。
  * 网页通道（GLM 网页版 / 千问国内版 / 腾讯元宝）只能在控制台按群手动选择，不参与自动降级。
  */
 import readline from 'node:readline/promises';
@@ -15,7 +15,7 @@ import { pathToFileURL } from 'node:url';
 import { stdin as input, stdout as output } from 'node:process';
 import { XCAIBot } from './bot.js';
 import { normalizeMainProvider } from './ai.js';
-import { AMD_DEFAULT_MODEL, AMD_FALLBACK_MODEL, AMD_DEFAULT_BASE, providerLabel } from './providers.js';
+import { AMD_DEFAULT_MODEL, AMD_FALLBACK_CHAIN, AMD_DEFAULT_BASE, providerLabel } from './providers.js';
 import { DemoDriver } from './drivers.js';
 import { KukeDriver } from './kuke.js';
 import { loadConfig } from './config.js';
@@ -90,10 +90,10 @@ async function main() {
   logger.info(`消息合批  : ${config.batchMs ? `${config.batchMs}ms 窗口（文字+图片并成一轮）` : '关闭'}`);
   logger.info(`日志级别  : ${config.logLevel}（XCAI_LOG_LEVEL=debug 看原始事件）`);
   logger.info(`状态文件  : ${config.stateFile}`);
-  // 自动降级：只使用 AMD API 模型（默认 GLM-5.3-Flash），与主模型共享同一个 Key 与限流队列
+  // 自动降级：只使用 AMD API 模型（默认链 DeepSeek-V4.1-Flash → Hy4.1-flash），与主模型共享同一个 Key 与限流队列
   const fbWanted = (Array.isArray(config.amdFallbackModels) ? config.amdFallbackModels : [config.amdFallbackModels])
     .map((x) => String(x || '').trim()).filter(Boolean);
-  const fbList = (fbWanted.length ? fbWanted : [AMD_FALLBACK_MODEL])
+  const fbList = (fbWanted.length ? fbWanted : [...AMD_FALLBACK_CHAIN])
     .filter((m) => !(mainProv === 'amd' && m === (config.model || AMD_DEFAULT_MODEL)));
   if (amdReady && fbList.length) {
     logger.info(`限流降级  : AMD ${fbList.join(' → ')}（主模型 429/异常时自动顶上，仅 AMD API 模型）`);

@@ -3,15 +3,46 @@
  *
  * 规范 id：amd | chatglm | qianwen-web | yuanbao-web
  *  - amd：AMD GPU Cloud（OpenAI 兼容 API），默认主模型，也是唯一允许「自动降级」的通道；
- *         默认模型 DeepSeek-V4.1-Flash，自动降级模型 GLM-5.3-Flash。
+ *         默认模型 GLM-5.3-Flash，自动降级链 DeepSeek-V4.1-Flash → Hy4.1-flash。
  *  - chatglm / qianwen-web / yuanbao-web：网页协议通道，只能在控制台手动为某个群选择。
  *  - 旧版 zai / hy4 等 id 只作为迁移别名映射到 amd，不再作为独立提供方存在。
  */
 
-export const AMD_DEFAULT_MODEL = 'DeepSeek-V4.1-Flash';
-export const AMD_FALLBACK_MODEL = 'GLM-5.3-Flash';
+export const AMD_DEFAULT_MODEL = 'GLM-5.3-Flash';
+// 自动降级链：默认主模型（GLM-5.3-Flash）429/繁忙时先用 DeepSeek-V4.1-Flash，
+// 再兜底 Hy4.1-flash（AMD API 实际 id 是 Hy4.1-flash，小写 f）
+export const AMD_FALLBACK_MODEL = 'DeepSeek-V4.1-Flash';
+export const AMD_FALLBACK_CHAIN = [AMD_FALLBACK_MODEL, 'Hy4.1-flash'];
 export const AMD_DEFAULT_BASE = 'https://developer.amd.com.cn/radeon/api/v1';
-export const AMD_CATALOG = [AMD_DEFAULT_MODEL, AMD_FALLBACK_MODEL];
+export const AMD_CATALOG = [AMD_DEFAULT_MODEL, ...AMD_FALLBACK_CHAIN];
+
+/**
+ * 把 AMD 模型名归一：空 / 旧网页模型名（如 glm-5.4、glm-4.7-flash、Hy4-flash）→ 默认 GLM-5.3-Flash；
+ * 目录内模型统一大小写。避免旧 .env 里 XCAI_MODEL=glm-5.4 被当成 AMD 模型去打请求。
+ */
+export function normalizeAmdModel(value) {
+  const s = String(value ?? '').trim();
+  if (!s) return AMD_DEFAULT_MODEL;
+  const hit = AMD_CATALOG.find((m) => m.toLowerCase() === s.toLowerCase());
+  if (hit) return hit;
+  if (/^glm-(?:4|5\.\d+)(?:[.-].*)?$/i.test(s) || /^hy4(?:[-_]flash)?$/i.test(s) || /^zai/i.test(s)) {
+    return AMD_DEFAULT_MODEL;
+  }
+  return s;
+}
+
+/**
+ * 某个群（主模型为 mainModel）的自动降级候选顺序：从完整链 [GLM-5.3-Flash, ...配置, ...目录] 里
+ * 去掉主模型自己。这样主模型切到 DS 时不会又把 DS 当降级模型重试一遍（旧 bug），
+ * 而是按 GLM → Hy4.1-flash 顺序兜底。
+ */
+export function fallbackModelsFor(mainModel, configured = []) {
+  const main = normalizeAmdModel(mainModel);
+  const conf = (Array.isArray(configured) ? configured : String(configured || '').split(','))
+    .map((x) => normalizeAmdModel(x)).filter(Boolean);
+  const order = [AMD_DEFAULT_MODEL, ...conf, ...AMD_CATALOG];
+  return [...new Set(order)].filter((m) => m !== main);
+}
 
 export const PROVIDERS = {
   amd: {
@@ -25,7 +56,7 @@ export const PROVIDERS = {
     stateful: false,
     defaultModel: AMD_DEFAULT_MODEL,
     models: AMD_CATALOG,
-    fallbackModels: [AMD_FALLBACK_MODEL],
+    fallbackModels: [...AMD_FALLBACK_CHAIN],
     keyEnv: 'XCAI_AMD_API_KEY',
     baseEnv: 'XCAI_AMD_BASE',
     legacyKeyEnvs: ['HY4_API_KEY', 'XCAI_HY4_API_KEY'],

@@ -317,6 +317,87 @@ export class KukeDriver {
     return this.getConversationHealth(key);
   }
 
+  /** 清掉某会话的可用性健康缓存（彻底清理群数据时用） */
+  clearConversationHealth(conversationId) {
+    const key = this._healthKey(conversationId);
+    if (!key) return;
+    this._convHealth.delete(key);
+    this._convCache.delete(key);
+  }
+
+  /**
+   * 主动探测一个会话的真实状态（绕开冷却缓存）：
+   *  - active：机器人仍在且已启用
+   *  - disabled：机器人仍在群里但被群主/管理员停用（保留数据）
+   *  - deleted：群已被删除/解散（应清除所有本地数据）
+   *  - kicked：机器人被移出/卸载，但群还在（应清除所有本地数据）
+   *  - unknown：网络/权限等无法判断（不清数据）
+   * 判定顺序：Bot API GET 会话 → 404 not installed 时再用用户只读接口确认群是否还存在、
+   * 机器人自己是否还在成员列表里（还在=禁用；不在=被踢）。
+   */
+  async probeConversationStatus(conversationId) {
+    const cid = String(conversationId ?? '').trim();
+    if (!cid) return { state: 'unknown', cid, error: '缺少会话 id' };
+    let res;
+    try {
+      res = await this._fetch(`${this.apiBase}/bot-api/conversations/${encodeURIComponent(cid)}`, {
+        method: 'GET', headers: this._headers(false), signal: AbortSignal.timeout(15000),
+      });
+    } catch (e) {
+      return { state: 'unknown', cid, code: 'network', error: String(e.message || e) };
+    }
+    const text = await res.text().catch(() => '');
+    let j = {};
+    try { j = text ? JSON.parse(text) : {}; } catch { /* 非 JSON */ }
+    const detail = String(j?.detail ?? j?.message ?? text).slice(0, 240);
+    if (res.ok) {
+      const conv = j?.conversation || j || {};
+      if (conv.bot_enabled === false) {
+        this._markConvDisabled(cid, 'bot_enabled=false');
+        return { state: 'disabled', cid, title: conv.display_title || conv.title || '', detail };
+      }
+      this._markConvSuccess(cid, { botEnabled: true });
+      return { state: 'active', cid, title: conv.display_title || conv.title || '', detail };
+    }
+    if (res.status === 404 && /conversation not found|会话不存在/i.test(detail)) {
+      return { state: 'deleted', cid, code: 'conversation_not_found', detail };
+    }
+    if (res.status === 403 && /disab|停用|禁用|banned/i.test(detail)) {
+      this._markConvDisabled(cid, detail);
+      return { state: 'disabled', cid, code: 'bot_disabled', detail };
+    }
+    if (res.status === 404 && /not installed|not in|未安装/i.test(detail)) {
+      // 机器人的 Bot API 对「被移出」和「被停用」都返回 404 Bot is not installed；
+      // 用用户只读接口查会话/成员来区分：群没了 → deleted；群在但机器人不在成员里 → kicked；
+      // 群在且机器人账号还在成员列表 → disabled（数据保留）。
+      let exists = null;
+      try {
+        await this.communityApi('GET', `/conversations/${encodeURIComponent(cid)}/messages/search`, { query: { q: 'a', limit: 1 } });
+        exists = true;
+      } catch (e) {
+        const d = String(e?.detail || e?.message || '');
+        if (e?.status === 404 && /conversation not found|会话不存在/i.test(d)) exists = false;
+        else if (e?.status === 403 || e?.status === 400 || /not a member|不是.*成员/i.test(d)) exists = true;
+      }
+      if (exists === false) return { state: 'deleted', cid, code: 'conversation_not_found', detail };
+      let botMember = null;
+      if (exists === true && this.botUserId != null) {
+        try {
+          const ms = await this.communityApi('GET', `/conversations/${encodeURIComponent(cid)}/members`);
+          const arr = Array.isArray(ms) ? ms : (Array.isArray(ms?.items) ? ms.items : []);
+          if (arr.length) {
+            botMember = arr.some((m) => Number(m?.user_id ?? m?.user?.id ?? m?.id) === Number(this.botUserId));
+          }
+        } catch { /* 查不到成员就保守处理 */ }
+      }
+      if (botMember === false) return { state: 'kicked', cid, code: 'bot_not_installed', exists: true, detail };
+      if (botMember === true) return { state: 'disabled', cid, code: 'bot_disabled', exists: true, detail };
+      return { state: 'unknown', cid, code: 'bot_not_installed', exists, detail };
+    }
+    if (res.status === 403) return { state: 'unknown', cid, code: 'forbidden', detail };
+    return { state: 'unknown', cid, status: res.status, detail };
+  }
+
   onEvent(fn) { this._handler = fn; }
 
   // ---------------------------------------------------------------- REST
@@ -638,6 +719,20 @@ export class KukeDriver {
         : Array.isArray(data?.data) ? data.data : [];
     // 服务端返回新→旧，统一翻成正序，调用方不用关心
     return arr.sort((a, b) => Number(a.id) - Number(b.id));
+  }
+
+  /** 按消息 id 取一条消息（Bot API 没有单条查询：用 after_id=id-1 / before_id=id+1 各试一次） */
+  async getMessageById(conversationId, messageId) {
+    const id = Number(messageId);
+    if (!Number.isFinite(id) || id <= 0) return null;
+    for (const opts of [{ after: id - 1 }, { before: id + 1 }]) {
+      try {
+        const arr = await this.getMessages(conversationId, 3, opts);
+        const hit = (Array.isArray(arr) ? arr : []).find((m) => Number(m?.id) === id);
+        if (hit) return hit;
+      } catch { /* 再试另一种翻法 */ }
+    }
+    return null;
   }
 
   /** 群信息：判断群聊 vs 私聊。私聊 conversation_id 是 direct 会话，无群标题。 */

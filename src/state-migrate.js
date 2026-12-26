@@ -10,7 +10,7 @@
  *
  * 迁移后的 state 带 `schemaVersion: 2`。重复调用结果不变。
  */
-import { AMD_DEFAULT_MODEL, normalizeProviderId } from './providers.js';
+import { AMD_DEFAULT_MODEL, AMD_CATALOG, normalizeProviderId } from './providers.js';
 
 export const SCHEMA_VERSION = 2;
 
@@ -27,7 +27,10 @@ export function isLegacyAmdProvider(value) {
 
 /** 旧模型名（Hy4-flash / glm-4.7-flash 等）——只用于判断，不用于运行期 */
 export function isLegacyAmdModel(value) {
-  return LEGACY_MODEL_RE.test(String(value ?? '').trim());
+  const s = String(value ?? '').trim();
+  // 当前 AMD 目录里的模型（GLM-5.3-Flash / DeepSeek-V4.1-Flash / Hy4.1-flash）都不是旧模型
+  if (AMD_CATALOG.some((m) => m.toLowerCase() === s.toLowerCase())) return false;
+  return LEGACY_MODEL_RE.test(s);
 }
 
 function migratePlatformSessions(ps) {
@@ -59,7 +62,7 @@ function migrateSession(s, index) {
     // 旧 Z.AI / Hy4 模型（glm-4.7-flash、Hy4-flash 等）在 AMD 上不存在 → 统一用默认模型
     if (!out.aiModel || isLegacyAmdModel(out.aiModel) || /^glm-4\.7/i.test(out.aiModel)) {
       out.aiModel = AMD_DEFAULT_MODEL;
-    } else if (String(out.aiModel) !== AMD_DEFAULT_MODEL && String(out.aiModel) !== 'GLM-5.3-Flash') {
+    } else if (!AMD_CATALOG.includes(String(out.aiModel))) {
       out.aiModel = AMD_DEFAULT_MODEL;
     }
     changed = true;

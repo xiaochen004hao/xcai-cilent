@@ -99,10 +99,9 @@ function getHeader(headers, name) {
 }
 
 function defaultSleep(ms) {
-  return new Promise((resolve) => {
-    const t = setTimeout(resolve, Math.max(0, ms));
-    t.unref?.();
-  });
+  // 不能 unref：这是在请求链路里 await 的退避等待，定时器不保持事件循环会让等待永远悬空
+  // （单测/脚本里会直接报 "Promise resolution is still pending"）
+  return new Promise((resolve) => { setTimeout(resolve, Math.max(0, ms)); });
 }
 
 export class OpenAICompatClient {
@@ -217,6 +216,9 @@ export class OpenAICompatClient {
       } catch (e) {
         if (!(e instanceof ApiError)) throw e;
         const canRetry = attempt <= this.maxRetries;
+        // 「模型繁忙/过载」（如 DeepSeek-V4.1-Flash is at capacity）重试没用，也别暂停共享限流器
+        // （降级模型用的另一个模型不受影响）：立刻抛给上层走自动降级，别白等退避
+        if (e.code === 'capacity') throw e;
         if (e.code === 'rate_limit') {
           const now = this._now();
           const baseWait = e.retryAfterMs > 0
@@ -290,7 +292,16 @@ export class OpenAICompatClient {
           status: res.status, code: 'auth', detail, retryAfterMs,
         });
       }
-      if (res.status === 429 || (retryAfterMs > 0 && /rate|limit|frequen|concurren|too many/i.test(`${detail} ${text}`))) {
+      const detailAll = `${detail} ${text}`;
+      // capacity：模型容量满载（"Model 'xxx' is at capacity; you can also use another model"），
+      // 与速率/并发限流不同——重试同一模型通常没用，应立刻交上层切到降级模型
+      const atCapacity = res.status === 429 && /at capacity|over[ -]?capacity|overloaded/i.test(detailAll);
+      if (atCapacity) {
+        throw new ApiError(`HTTP 429${detail ? `: ${detail}` : ''}`, {
+          status: res.status, code: 'capacity', detail, retryAfterMs: 0,
+        });
+      }
+      if (res.status === 429 || (retryAfterMs > 0 && /rate|limit|frequen|concurren|too many/i.test(detailAll))) {
         throw new ApiError(`HTTP 429${detail ? `: ${detail}` : ''}`, {
           status: res.status, code: 'rate_limit', detail, retryAfterMs,
         });

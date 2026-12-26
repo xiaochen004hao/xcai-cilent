@@ -15,6 +15,33 @@
  * 需要时 push 合并结果。两个实例都按同一规则合并，最终收敛；同一时间仍建议只让一个实例收消息。
  */
 const DEFAULT_API = 'https://api.github.com';
+const RATE_LIMIT_RE = /rate limit|too many requests/i;
+
+/** fetch 抛 TypeError: fetch failed 时真正的原因藏在 e.cause（ECONNRESET/ETIMEDOUT/ENOTFOUND/TLS…） */
+function networkErrorText(e) {
+  const cause = e?.cause;
+  const bits = [];
+  if (cause?.code) bits.push(String(cause.code));
+  if (cause?.message && cause.message !== e?.message) bits.push(String(cause.message));
+  if (e?.name && e.name !== 'Error' && e.name !== 'TypeError') bits.push(e.name);
+  const suffix = bits.length ? `（${[...new Set(bits)].join(' / ')}）` : '';
+  return `GitHub 同步网络错误: ${e?.message || String(e)}${suffix}`;
+}
+
+/** 识别 GitHub 限流（403 + x-ratelimit-remaining:0 / 429 / 文案），区分于网络错误与权限错误 */
+function rateLimitError(res, text, data) {
+  const h = res.headers;
+  const remaining = h && typeof h.get === 'function' ? h.get('x-ratelimit-remaining') : null;
+  const reset = Number(h && typeof h.get === 'function' ? h.get('x-ratelimit-reset') : 0) || 0;
+  const retryAfter = Number(h && typeof h.get === 'function' ? h.get('retry-after') : 0) || 0;
+  const detail = String(data?.message || text || '');
+  const limited = res.status === 429 || remaining === '0' || RATE_LIMIT_RE.test(detail);
+  if (!limited || (res.status !== 403 && res.status !== 429)) return null;
+  let when = '';
+  if (reset > 0) when = new Date(reset * 1000).toLocaleString('zh-CN', { hour12: false });
+  else if (retryAfter > 0) when = `约 ${retryAfter}s 后`;
+  return new Error(`GitHub 接口限流 HTTP ${res.status}${when ? `（恢复时间 ${when}）` : ''}: ${(detail || 'rate limit').slice(0, 160)}`);
+}
 
 export class GitHubGistStore {
   constructor({
@@ -24,6 +51,9 @@ export class GitHubGistStore {
     apiBase = DEFAULT_API,
     fetchImpl,
     timeout = 12000,
+    retries = 1,
+    retryDelayMs = 600,
+    sleep,
     log = () => {},
     onGistId = () => {},
   } = {}) {
@@ -33,6 +63,9 @@ export class GitHubGistStore {
     this.apiBase = String(apiBase || DEFAULT_API).replace(/\/$/, '');
     this._fetch = fetchImpl || globalThis.fetch;
     this.timeout = timeout;
+    this.retries = Math.max(0, Number(retries) || 0);
+    this.retryDelayMs = Math.max(0, Number(retryDelayMs) || 0);
+    this._sleep = sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
     this.log = log;
     this.onGistId = onGistId;
   }
@@ -48,21 +81,43 @@ export class GitHubGistStore {
   }
 
   async _request(method, pathname, body) {
-    let res;
-    try {
-      res = await this._fetch(`${this.apiBase}${pathname}`, {
-        method,
-        headers: this._headers(),
-        body: body === undefined ? undefined : JSON.stringify(body),
-        signal: AbortSignal.timeout(this.timeout),
-      });
-    } catch (e) {
-      throw new Error(`GitHub 同步网络错误: ${e.message}`);
+    const maxAttempts = 1 + this.retries;
+    let lastErr = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      if (attempt > 1) {
+        // 仅对网络错误/5xx 退避重试一次（默认共 2 次尝试），别把偶发断连直接报给用户
+        await this._sleep(this.retryDelayMs * (2 ** (attempt - 2)));
+        this.log(`GitHub 请求失败，第 ${attempt - 1} 次重试 ${method} ${pathname}…`);
+      }
+      let res;
+      try {
+        res = await this._fetch(`${this.apiBase}${pathname}`, {
+          method,
+          headers: this._headers(),
+          body: body === undefined ? undefined : JSON.stringify(body),
+          signal: AbortSignal.timeout(this.timeout),
+        });
+      } catch (e) {
+        lastErr = new Error(networkErrorText(e));
+        if (attempt < maxAttempts) continue;
+        throw lastErr;
+      }
+      let text;
+      try {
+        text = await res.text();
+      } catch (e) {
+        lastErr = new Error(networkErrorText(e));
+        if (attempt < maxAttempts) continue;
+        throw lastErr;
+      }
+      let data = null;
+      try { data = text ? JSON.parse(text) : null; } catch { /* 非 JSON */ }
+      const rl = rateLimitError(res, text, data);
+      if (rl) throw rl; // 限流重试也白搭，直接报出恢复时间
+      if ((res.status >= 500 || res.status === 429) && attempt < maxAttempts) continue;
+      return { res, text, data };
     }
-    const text = await res.text();
-    let data = null;
-    try { data = text ? JSON.parse(text) : null; } catch { /* 非 JSON */ }
-    return { res, text, data };
+    throw lastErr || new Error('GitHub 请求失败');
   }
 
   static _errDetail(res, text, data) {

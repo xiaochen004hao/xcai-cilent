@@ -143,7 +143,7 @@ test('search：用户 / 成员 / 群 / 消息（含 @发送者、类别前缀）
   const m = JSON.parse((await runner.run(':[>search成员Xiao', ctx)).replace(/^【[^】]*】\n/, ''));
   assert.equal(m[0].用户ID, 643);
   assert.equal(m[0].角色, '群主');
-  assert.equal(m[0].等级, 7);
+  assert.equal(m[0].群等级, 7);
   assert.equal(m[0].CCW号, 'oid643');
   // 群
   const g = JSON.parse((await runner.run(':[>search群官方', ctx)).replace(/^【[^】]*】\n/, ''));
@@ -155,7 +155,7 @@ test('search：用户 / 成员 / 群 / 消息（含 @发送者、类别前缀）
   assert.equal(ms.匹配总数, 2);
   assert.equal(ms.结果[0].发送者, 'XiaoChen002Hao');
   assert.equal(ms.结果[0].发送者ID, 643);
-  assert.equal(ms.结果[0].发送者等级, 7);
+  assert.equal(ms.结果[0].群等级, 7);
   assert.match(ms.结果[0].内容, /^把他头像发出来/);
   const lastMsgCall = calls.filter((c) => c[1] === '/conversations/2248/messages/search').at(-1);
   assert.equal(lastMsgCall[2].query.sender_id, 643);
@@ -208,7 +208,7 @@ test('search消息：无用户令牌时本地退化筛选最近消息（不崩�
 test('提交给模型的文本带 (#用户ID)：模型能拿到查人工具所需的 ID', async () => {
   const asked = [];
   const bot = new XCAIBot({
-    chatDriver: 'demo', botKey: 'B', logLevel: 'quiet', batchMs: 0,
+    chatDriver: 'demo', botKey: 'B', logLevel: 'quiet', batchMs: 0, throttleEnabled: false,
     stateFile: 'test/.state/_fmt-uid.json',
   });
   const driver = new (await import('../src/drivers.js')).DemoDriver();
@@ -221,7 +221,7 @@ test('提交给模型的文本带 (#用户ID)：模型能拿到查人工具所�
   bot.saveState = async () => {};
   await s.enqueue({ id: '1637082', conversation_id: 'gFmt', sender_id: 643, sender_display_name: 'XiaoChen002Hao', sender_level: 7, content: '把他头像发出来', type: 'text' });
   await new Promise((r) => setTimeout(r, 30));
-  assert.match(asked[0], /#1637082 XiaoChen002Hao\(#643\)：把他头像发出来/);
+  assert.match(asked[0], /#1637082 XiaoChen002Hao\(#643\)\[群等级:Lv\.7\]：把他头像发出来/, '群等级放在发送者后面，不贴在消息末尾');
   // 回声不带 (#id)
   await s.enqueue({ id: 'echo-1', conversation_id: 'gFmt', sender_display_name: 'XCAI', content: '我看看', type: 'text', _echo: true });
   await new Promise((r) => setTimeout(r, 30));
@@ -356,7 +356,7 @@ test('KukeDriver 会话健康度：成功返回/列表包含/事件标记 → �
   await assert.rejects(() => d3.communityApi('GET', '/users/search', { query: { q: 'bad' } }), /422.*too short/);
 });
 
-test('Bot：bot.removed / 机器人被移出群 保留历史并标记不可用；其它成员被移出不影响；控制台会话带 link 状态', async () => {
+test('Bot：bot.removed / 机器人被移出群 彻底清除本地数据并标记不可用；其它成员被移出不影响；控制台会话带 link 状态', async () => {
   const dir = 'test/.state/_conn-health';
   const fs = await import('node:fs/promises');
   await fs.rm(dir, { recursive: true, force: true });
@@ -429,7 +429,8 @@ test('Bot：bot.removed / 机器人被移出群 保留历史并标记不可用�
   assert.equal(driver.isConversationUnavailable('2248'), true);
   assert.equal(driver.getConversationHealth('2248').status, 'missing');
   assert.equal(bot.sessions.has('2248'), false);
-  assert.ok(bot.state.sessions['2248'], '历史状态保留，不删 state');
+  assert.equal(bot.state.sessions['2248'], undefined, '机器人被移出（不是禁用）：彻底删除 state 中的会话数据');
+  assert.ok(bot.state.deletedConversations['2248'], '写入删除墓碑，防止状态同步复活');
   // 4) 重新入群事件 → 恢复可访问
   bot.driver.getGroupTitle = async () => 'XCAI TEST';
   await bot.handleEvent('bot.installed', { conversation_id: '2248', title: 'XCAI TEST' });
@@ -447,4 +448,319 @@ test('Bot：bot.removed / 机器人被移出群 保留历史并标记不可用�
   assert.match(info.linkReason, /不在该会话|被移出/);
   await rc2.close();
   await fs.rm(dir, { recursive: true, force: true });
+});
+
+// ------------------------------------------------------------------ search：参数清洗（防模型把正文粘进参数）
+test('search 参数清洗：模型把整句解释/括号备注粘在关键词后，仍只取纯关键词（组队不再 80 字符 422）', async () => {
+  const calls = [];
+  const communityApi = async (method, p, opts) => {
+    calls.push([method, p, opts]);
+    if (p === '/teamup/profiles') {
+      const q = opts.query.search || '';
+      if (q.length > 80) throw new Error('KukeChat 社区接口 GET /teamup/profiles -> 422 search: String should have at most 80 characters（参数不合法）');
+      return [{ id: 5, user_id: 103, headline: '招美术', author: { nickname: '舒小晚' }, skills: ['art'], looking_for: ['program'], status: 'recruiting' }];
+    }
+    if (p === '/users/search') return [{ id: 643, nickname: '小明', username: 'xm' }];
+    if (p === '/conversations/2248/messages/search') return { total: 1, items: [{ message: { id: 1637082, sender_id: 643, sender_display_name: 'XiaoChen002Hao', content: '把他头像发出来', created_at: '2026-12-26T02:33:22Z' } }] };
+    throw new Error(`unexpected ${p}`);
+  };
+  const runner = createToolRunner({ communityApi, getUser: async (id) => ({ user: { id, nickname: 'XiaoChen002Hao' } }) });
+  const ctx = { conversationId: '2248', communityApi };
+  const fakeFetch = async (url, init) => {
+    const body = JSON.parse(init.body || '{}');
+    calls.push(['CCW', String(url), body]);
+    return new Response(JSON.stringify({ code: 200, body: { data: [] } }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+  ctx._fetch = fakeFetch;
+
+  // 日志原样：search组队:GameJam （刚才搜到的放着）广场上现在挂着几条招募：...
+  const teamOut = await runner.run(':[>search组队:GameJam （刚才搜到的放着）广场上现在挂着几条招募：舒小晚在招美术、策划、音效；鲲鹏展翅找美术', ctx);
+  assert.match(teamOut, /【GameJam 组队中心】/);
+  assert.match(teamOut, /招美术/);
+  const teamCall = calls.filter((c) => c[1] === '/teamup/profiles').at(-1);
+  assert.equal(teamCall[2].query.search, 'GameJam', '只取第一个词，不带解释/备注');
+
+  // search学生 CCW 社区那边我看看。 → keyword=CCW
+  await runner.run(':[>search学生 CCW 社区那边我看看。', ctx);
+  const stuCall = calls.filter((c) => c[0] === 'CCW' && c[1].includes('es_student/search')).at(-1);
+  assert.equal(stuCall[2].keyword, 'CCW');
+
+  // search帖子scratch 嗯，搜作品这块我换个关键词试试。 → keyword=scratch
+  await runner.run(':[>search帖子scratch 嗯，搜作品这块我换个关键词试试。', ctx);
+  const postCall = calls.filter((c) => c[0] === 'CCW' && c[1].includes('post/search')).at(-1);
+  assert.equal(postCall[2].keyword, 'scratch');
+
+  // search用户 小明 帮我找一下这个人的资料 → q=小明
+  await runner.run(':[>search用户 小明 帮我找一下这个人的资料', ctx);
+  const userCall = calls.filter((c) => c[1] === '/users/search').at(-1);
+  assert.equal(userCall[2].query.q, '小明');
+
+  // search消息头像 @643 帮我看看。 → q=头像 + sender_id=643（@token 后面粘了说明也能解析）
+  const msgOut = await runner.run(':[>search消息头像 @643 帮我看看。', ctx);
+  assert.match(msgOut, /把他头像发出来/);
+  const msgCall = calls.filter((c) => c[1] === '/conversations/2248/messages/search').at(-1);
+  assert.equal(msgCall[2].query.q, '头像');
+  assert.equal(msgCall[2].query.sender_id, 643);
+
+  // 引号包裹：关键词里带空格也能保留；超长关键词按接口上限截断
+  calls.length = 0;
+  await runner.run(':[>search组队「Game Jam 组队」 帮我看看', ctx);
+  const q2 = calls.filter((c) => c[1] === '/teamup/profiles').at(-1)[2].query.search;
+  assert.equal(q2, 'Game Jam 组队');
+  await runner.run(`:[>search组队${'超长关键词'.repeat(30)}`, ctx);
+  const q3 = calls.filter((c) => c[1] === '/teamup/profiles').at(-1)[2].query.search;
+  assert.ok(q3.length <= 80, `组队搜索关键词应截断到 80 字符内，实际 ${q3.length}`);
+});
+
+// ------------------------------------------------------------------ search：CCW 作品 / 创作者 / 热词 / 社区
+test('search：CCW 作品（关键词/热门/作者作品）、创作者(大佬)、热词、社区总览', async () => {
+  const apiCalls = [];
+  const fetchCalls = [];
+  const jsonBody = (body) => new Response(JSON.stringify({ code: 200, msg: 'ok', body }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  const fakeFetch = async (url, init = {}) => {
+    const u = String(url);
+    const body = JSON.parse(init.body || '{}');
+    fetchCalls.push({ u, body });
+    if (u.includes('creation/search/page')) {
+      return jsonBody({ totalNum: 128, data: [{
+        title: '<em>联机</em>枪战', oid: 'oid1', likeCount: 53880, viewCount: 2594198, favoriteCount: 32955, commentCount: 59401,
+        tags: ['游戏', '射击'], description: '一个<b>联机</b>射击作品', createdAt: 1653996165000,
+        student: { name: 'bob', oid: 's1' }, latestCoverLink: 'https://cover/1.png',
+      }] });
+    }
+    if (u.includes('creation/recommend')) {
+      return jsonBody({ data: [{ title: '热门作品A', oid: 'oidA', likeCount: 100, student: { name: 'flywen', oid: 's2' } }] });
+    }
+    if (u.includes('creation/page_by_student')) {
+      return jsonBody({ totalNum: 3, data: [{ title: '家铭的联机教程', oid: 'oidB', likeCount: 50, student: { name: '家铭Jamin', oid: 's3' } }] });
+    }
+    if (u.includes('es_student/search')) {
+      return jsonBody({ data: [{ name: '<em>家铭</em>Jamin', oid: 's3' }, { name: '家铭Jamin的小号', oid: 's9' }] });
+    }
+    if (u.includes('search/hot_words')) return jsonBody(['我的世界', '跑酷', '双人']);
+    if (u.includes('post/search')) return jsonBody({ data: [] });
+    return jsonBody({});
+  };
+  const communityApi = async (method, p, opts) => {
+    apiCalls.push([method, p, opts]);
+    if (p === '/users/ccw-creators') {
+      return { items: [
+        { id: 1, nickname: '酷可mc', ccw_name: '酷可mc', ccw_student_oid: 'oidC', ccw_follower_count: 38740, ccw_creation_count: 131, ccw_like_count: 103056, ccw_view_count: 4777494, ccw_bio: '咕咕咕~ 赞助' },
+        { id: 2, nickname: '别的大佬', ccw_name: '别的大佬', ccw_student_oid: 'oidD', ccw_follower_count: 100, ccw_creation_count: 5, ccw_like_count: 10, ccw_view_count: 20, ccw_bio: '做游戏' },
+      ], total: 2 };
+    }
+    if (p === '/posts/feed') return [{ id: 9, author: { nickname: 'Airbus' }, content: '#飞友报 通知', like_count: 3, comment_count: 1, topics: [] }];
+    throw new Error(`unexpected ${p}`);
+  };
+  const runner = createToolRunner({ communityApi });
+  const ctx = { conversationId: '2248', _fetch: fakeFetch, communityApi };
+
+  // 1) 作品：按标题搜（POST creation/search/page），<em>/<b> 标签清掉
+  const works = JSON.parse((await runner.run(':[>search作品联机枪战 帮我看看有没有人做', ctx)).replace(/^【[^】]*】\n/, ''));
+  assert.equal(works.匹配总数, 128);
+  assert.equal(works.结果[0].标题, '联机枪战');
+  assert.equal(works.结果[0].作品号, 'oid1');
+  assert.equal(works.结果[0].链接, 'https://www.ccw.site/detail/oid1');
+  assert.equal(works.结果[0].作者, 'bob');
+  assert.equal(works.结果[0].作者CCW号, 's1');
+  assert.equal(works.结果[0].赞, 53880);
+  assert.equal(works.结果[0].标签, '游戏、射击');
+  assert.equal(works.结果[0].简介, '一个联机射击作品');
+  assert.equal(works.结果[0].封面, 'https://cover/1.png');
+  const searchCall = fetchCalls.filter((c) => c.u.includes('creation/search/page')).at(-1);
+  assert.equal(searchCall.body.title, '联机枪战', '关键词清洗后传给 title（不带解释文字）');
+  assert.equal(searchCall.body.sortField, 'likeCount');
+
+  // 2) 作品（留空）= 热门推荐
+  const hot = JSON.parse((await runner.run(':[>search作品', ctx)).replace(/^【[^】]*】\n/, ''));
+  assert.equal(hot.结果[0].标题, '热门作品A');
+  assert.equal(fetchCalls.filter((c) => c.u.includes('creation/recommend')).at(-1).body.num, 15);
+
+  // 3) 作品作者:昵称 → 先解析 CCW 号，再按作者列出作品
+  const byAuthor = JSON.parse((await runner.run(':[>search作品作者:家铭Jamin', ctx)).replace(/^【[^】]*】\n/, ''));
+  assert.equal(byAuthor.作者, '家铭Jamin');
+  assert.equal(byAuthor.作者CCW号, 's3');
+  assert.equal(byAuthor.结果[0].标题, '家铭的联机教程');
+  const byStu = fetchCalls.filter((c) => c.u.includes('creation/page_by_student')).at(-1);
+  assert.deepEqual(byStu.body.studentOids, ['s3']);
+  // 作者留空 → 格式错误
+  assert.match(await runner.run(':[>search作品作者:', ctx), /^Error: 格式/);
+
+  // 4) 创作者（别名 大佬）：走 /users/ccw-creators；关键词本地筛
+  const creators = JSON.parse((await runner.run(':[>search创作者', ctx)).replace(/^【[^】]*】\n/, ''));
+  assert.equal(creators.结果[0].排名, 1);
+  assert.equal(creators.结果[0].昵称, '酷可mc');
+  assert.equal(creators.结果[0].粉丝, 38740);
+  assert.equal(creators.结果[0].主页, 'https://www.ccw.site/student/oidC');
+  assert.equal(apiCalls.filter((c) => c[1] === '/users/ccw-creators').at(-1)[2].query.limit, 10);
+  const filtered = JSON.parse((await runner.run(':[>search大佬游戏', ctx)).replace(/^【[^】]*】\n/, ''));
+  assert.equal(filtered.结果.length, 1);
+  assert.equal(filtered.结果[0].昵称, '别的大佬');
+  assert.equal(filtered.结果[0].排名, 2, '筛选后仍保留原榜单名次');
+
+  // 5) 热词
+  const hotWords = JSON.parse((await runner.run(':[>search热词', ctx)).replace(/^【[^】]*】\n/, ''));
+  assert.deepEqual(hotWords.热词, ['我的世界', '跑酷', '双人']);
+
+  // 6) 社区总览：热词 + 热门作品 + 创作者榜 + 动态广场
+  const overview = await runner.run(':[>search社区', ctx);
+  assert.match(overview, /【CCW 社区】/);
+  assert.match(overview, /热门搜索词：我的世界、跑酷/);
+  assert.match(overview, /热门作品/);
+  assert.match(overview, /热门作品A/);
+  assert.match(overview, /酷可mc（粉丝 38740/);
+  assert.match(overview, /动态广场热门/);
+  assert.match(overview, /Airbus/);
+});
+
+test('search：CCW 学生结果里的 <em> 高亮标签会被清掉', async () => {
+  const runner = createToolRunner();
+  const fakeFetch = async (url) => new Response(JSON.stringify({ code: 200, body: { data: [
+    { name: '<em>联机</em>狙神', oid: 'oid1', followerCount: 19, creationCount: 3, bio: '<em>联机</em>爱好者' },
+  ] } }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  const out = await runner.run(':[>search学生联机', { _fetch: fakeFetch });
+  assert.match(out, /联机狙神/);
+  assert.doesNotMatch(out, /<em>/, '返回给模型的 JSON 里不应再带高亮标签');
+});
+
+// ------------------------------------------------------------------ search：参考仓库扩展的深度查询
+test('search：作品详情 / 星球 / 推荐作者 / 作品精选·潜力 / 动态详情 / 上下文 / 精华 / 公告 / 排行榜 / 组队总览', async () => {
+  const fetchCalls = [];
+  const apiCalls = [];
+  const jb = (body) => new Response(JSON.stringify({ code: 200, msg: 'ok', body }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  const fakeFetch = async (url, init = {}) => {
+    const u = String(url);
+    const body = JSON.parse(init.body || '{}');
+    fetchCalls.push({ u, body });
+    if (u.includes('creation/detail')) {
+      return jb({
+        title: 'mmo联机枪战1', oid: '6295fa855831fa49f7fa592a', likeCount: 53880, viewCount: 2594198, favoriteCount: 32955, commentCount: 59401,
+        tags: ['游戏', '射击'], description: '**长简介**：好玩', createdAt: 1653996165000, updatedAt: 1700000000000,
+        student: { name: 'bob', oid: 's1' }, creationRelease: { version: '769.0', customVersion: '1.17.224', updatedAt: 1772960696000, description: '修了bug' },
+        teamMemberRespList: [{ nickname: '队员A' }],
+      });
+    }
+    if (u.includes('comment/page_by_topic')) {
+      return jb({ data: [
+        { commenter: { name: '玩家甲' }, content: '好玩！<b>推荐</b>', likeCount: 27, replyCount: 3 },
+        { commenter: { name: '玩家乙' }, content: '一般', likeCount: 5 },
+      ] });
+    }
+    if (u.includes('hash_tag/search/v2')) {
+      return jb({ data: [{ id: 59, identifier: '<em>游戏</em>', description: '做<em>游戏</em>最酷', creationCount: 100, memberCount: 50, favoritedStudentCount: 5287 }] });
+    }
+    if (u.includes('recommend_creator/list')) {
+      return jb([
+        { name: '春星', studentOid: 'oidX', followerCount: 2283, creationCount: 10, bio: '编程人', creatorType: 'EXCELLENT' },
+        { name: '潜力君', studentOid: 'oidY', followerCount: 20, creationCount: 2, creatorType: 'POTENTIAL' },
+      ]);
+    }
+    if (u.includes('creation/excellent/list')) return jb([{ title: '精选作品X', oid: 'oidE', likeCount: 100, student: { name: 'A', oid: 'sA' } }]);
+    if (u.includes('creation/potential/list')) return jb([{ title: '潜力作品Y', oid: 'oidP', likeCount: 10, student: { name: 'B', oid: 'sB' } }]);
+    return jb({});
+  };
+  const communityApi = async (method, p, opts) => {
+    apiCalls.push([p, opts]);
+    if (p === '/conversations/2248/messages/1637082/context') {
+      return [
+        { id: 1637080, sender_id: 643, sender_display_name: 'XiaoChen', content: '前一条', created_at: '2026-12-26T02:33:20Z' },
+        { id: 1637082, sender_id: 643, sender_display_name: 'XiaoChen', content: '锚点消息', created_at: '2026-12-26T02:33:22Z' },
+      ];
+    }
+    if (p === '/conversations/2248/featured-messages') {
+      return [{ id: 1, message_id: 1637000, created_at: '2026-12-25T10:00:00Z', set_by: { nickname: '群主' }, message: { id: 1637000, sender_id: 5, sender_display_name: '小明', content: '重要的话' } }];
+    }
+    if (p === '/conversations/2248/announcements') {
+      return [{ id: 3, content: '群规：<b>友好</b>', author_display_name: '群主', pinned: true, created_at: '2026-12-20T10:00:00Z', confirmed_count: 12 }];
+    }
+    if (p === '/conversations/2248/leaderboard') {
+      return { items: [{ rank: 1, user_id: 5, user: { nickname: '小明' }, level: 7, activity_score: 100, message_count: 50, checkin_count: 5, current_checkin_streak: 2 }] };
+    }
+    if (p === '/posts/1752') {
+      return { id: 1752, author_id: 1977, author: { nickname: 'Airbus' }, content: '#飞友报 通知', topics: [{ name: '飞友报' }], like_count: 3, comment_count: 21, image_urls: ['https://x/1.png'], created_at: '2026-12-25T10:00:00Z' };
+    }
+    if (p === '/posts/1752/comments') {
+      return [{ author: { nickname: '小王' }, content: '收到', like_count: 2, created_at: '2026-12-25T11:00:00Z' }];
+    }
+    if (p === '/teamup/profiles') return [{ id: 5, user_id: 103, headline: '找美术', author: { nickname: '舒小晚' }, skills: ['art'], looking_for: ['program'], status: 'recruiting' }];
+    if (p === '/teamup/stats') return { profile_count: 184 };
+    if (p === '/teamup/event/current') return { title: '2026 冬季 GameJam', days_left: 5 };
+    if (p === '/teamup/skills') return [{ skill: 'program', count: 128 }, { skill: 'art', count: 72 }];
+    throw new Error(`unexpected ${p}`);
+  };
+  const runner = createToolRunner({ communityApi });
+  const ctx = { conversationId: '2248', botUserId: 1253, botName: 'XCAI', _fetch: fakeFetch, communityApi };
+
+  // 作品详情：全资料 + 版本 + 团队成员 + 热门评论（按赞排序）+ 去标签
+  const detail = JSON.parse((await runner.run(':[>search作品详情6295fa855831fa49f7fa592a', ctx)).replace(/^【[^】]*】\n/, ''));
+  assert.equal(detail.标题, 'mmo联机枪战1');
+  assert.equal(detail.当前发布, '版本 769.0 · 自定义版本 1.17.224 · 发布 03-08 17:04');
+  assert.equal(detail.更新说明, '修了bug');
+  assert.deepEqual(detail.团队成员, ['队员A']);
+  assert.equal(detail.热门评论[0].评论者, '玩家甲');
+  assert.equal(detail.热门评论[0].内容, '好玩！推荐');
+  assert.equal(detail.热门评论[0].赞, 27);
+  assert.equal(fetchCalls.filter((c) => c.u.includes('creation/detail')).at(-1).body.oid, '6295fa855831fa49f7fa592a');
+  // 没给作品号 → 友好提示不报错
+  assert.match(await runner.run(':[>search作品详情', ctx), /需要作品号/);
+
+  // 星球
+  const planet = JSON.parse((await runner.run(':[>search星球游戏', ctx)).replace(/^【[^】]*】\n/, ''));
+  assert.equal(planet.结果[0].星球, '游戏');
+  assert.equal(planet.结果[0].简介, '做游戏最酷');
+  assert.equal(planet.结果[0].作品数, 100);
+  assert.match(await runner.run(':[>search星球', ctx), /^Error: 格式/);
+
+  // 推荐作者
+  const rec = JSON.parse((await runner.run(':[>search推荐作者', ctx)).replace(/^【[^】]*】\n/, ''));
+  assert.equal(rec.结果[0].昵称, '春星');
+  assert.equal(rec.结果[0].类型, '精选创作者');
+  assert.equal(rec.结果[1].类型, '潜力创作者');
+
+  // 作品精选 / 作品潜力
+  const ex = JSON.parse((await runner.run(':[>search作品精选', ctx)).replace(/^【[^】]*】\n/, ''));
+  assert.equal(ex.结果[0].标题, '精选作品X');
+  assert.equal(ex.说明, 'CCW 精选作品');
+  const pot = JSON.parse((await runner.run(':[>search作品潜力', ctx)).replace(/^【[^】]*】\n/, ''));
+  assert.equal(pot.结果[0].标题, '潜力作品Y');
+
+  // 动态详情：正文 + 评论摘录
+  const post = JSON.parse((await runner.run(':[>search动态详情1752', ctx)).replace(/^【[^】]*】\n/, ''));
+  assert.equal(post.动态ID, 1752);
+  assert.equal(post.作者, 'Airbus');
+  assert.match(post.内容, /飞友报/);
+  assert.equal(post.评论摘录[0].作者, '小王');
+  assert.equal(post.评论摘录[0].内容, '收到');
+  assert.match(await runner.run(':[>search动态详情', ctx), /需要动态ID/);
+
+  // 上下文
+  const ctxOut = JSON.parse((await runner.run(':[>search上下文1637082', ctx)).replace(/^【[^】]*】\n/, ''));
+  assert.equal(ctxOut.锚点消息, 1637082);
+  assert.equal(ctxOut.共, 2);
+  assert.match(ctxOut.上下文[0], /#1637080 .*XiaoChen\(#643\)：前一条/);
+  const ctxCall = apiCalls.filter((c) => c[0] === '/conversations/2248/messages/1637082/context').at(-1);
+  assert.equal(ctxCall[1].query.before, 6);
+  assert.equal(ctxCall[1].query.after, 6);
+
+  // 精华 / 公告 / 排行榜
+  const feat = JSON.parse((await runner.run(':[>search精华', ctx)).replace(/^【[^】]*】\n/, ''));
+  assert.equal(feat.精华消息[0].发送者, '小明');
+  assert.equal(feat.精华消息[0].内容, '重要的话');
+  const ann = JSON.parse((await runner.run(':[>search公告', ctx)).replace(/^【[^】]*】\n/, ''));
+  assert.equal(ann.群公告[0].内容, '群规：友好');
+  assert.equal(ann.群公告[0].置顶, true);
+  const lb = JSON.parse((await runner.run(':[>search排行榜发言本周', ctx)).replace(/^【[^】]*】\n/, ''));
+  assert.equal(lb.榜单, '本周发言榜');
+  assert.equal(lb.结果[0].昵称, '小明');
+  assert.equal(lb.结果[0].发言数, 50);
+  const lbCall = apiCalls.filter((c) => c[0] === '/conversations/2248/leaderboard').at(-1);
+  assert.equal(lbCall[1].query.type, 'message');
+  assert.equal(lbCall[1].query.period, 'week');
+
+  // 组队（无关键词）：带统计 + 当前活动 + 技能分布
+  const team = JSON.parse((await runner.run(':[>search组队', ctx)).replace(/^【[^】]*】\n/, ''));
+  assert.equal(team.组队中心统计.profile_count, 184);
+  assert.equal(team.当前活动.title, '2026 冬季 GameJam');
+  assert.equal(team.技能分布[0].skill, 'program');
+  assert.equal(team.结果[0].标题, '找美术');
 });

@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { XCAIBot } from '../src/bot.js';
 
 const quiet = (over = {}) => {
-  const bot = new XCAIBot({ chatDriver: 'demo', botKey: 'B', thinking: 'fast', batchMs: 0, rateLimitCooldownMs: 30, ...over });
+  const bot = new XCAIBot({ chatDriver: 'demo', botKey: 'B', thinking: 'fast', batchMs: 0, rateLimitCooldownMs: 30, throttleEnabled: false, ...over });
   bot.log.info = () => {};
   bot.log.warn = () => {};
   bot.log.debug = () => {};

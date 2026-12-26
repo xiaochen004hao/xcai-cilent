@@ -1,10 +1,10 @@
 # XCAI 群聊机器人（xcai-js）
 
-把 KukeChat 群聊里的机器人接上大模型的纯 JS 实现：**AMD GPU Cloud（DeepSeek-V4.1-Flash 默认主模型 + GLM-5.3-Flash 自动降级）**、本地运行期控制台（概览 / 群聊 / 配置 / 日志）、多群上下文管理、工具调用、视觉识图、自主续发与安全兜底。
+把 KukeChat 群聊里的机器人接上大模型的纯 JS 实现：**AMD GPU Cloud（GLM-5.3-Flash 默认主模型 + DeepSeek-V4.1-Flash → Hy4.1-flash 自动降级）**、本地运行期控制台（概览 / 群聊 / 配置 / 日志）、多群上下文管理、工具调用、视觉识图、自主续发与安全兜底。
 
 > 架构概述
-> - **默认主通道**：AMD GPU Cloud（OpenAI 兼容 API，Key 走 `XCAI_AMD_API_KEY`），主模型 `DeepSeek-V4.1-Flash`，思考档位默认最低档 `fast`。
-> - **自动降级**：主模型 429/鉴权/超时/5xx/网络异常时，用**同一个 AMD Key** 自动切到 `GLM-5.3-Flash` 顶一轮；主模型与降级模型共享同一个串行限流队列（`src/api-limiter.js`），429 时整条通道一起暂停。**只有 AMD API 模型参与自动降级**。
+> - **默认主通道**：AMD GPU Cloud（OpenAI 兼容 API，Key 走 `XCAI_AMD_API_KEY`），主模型 `GLM-5.3-Flash`，思考档位默认最低档 `fast`。
+> - **自动降级**：主模型 429/模型满载/鉴权/超时/5xx/网络异常时，用**同一个 AMD Key** 按 `DeepSeek-V4.1-Flash → Hy4.1-flash` 顺序顶一轮；主模型与降级模型共享同一个串行限流队列（`src/api-limiter.js`），429 时整条通道一起暂停。**只有 AMD API 模型参与自动降级**。
 > - **网页通道**：GLM 网页版（chatglm）/ 千问国内版（qianwen-web）/ 腾讯元宝（yuanbao-web）只能在控制台**按群手动选择**，也可用 `XCAI_MAIN_PROVIDER` 指定为全局主通道，但绝不进入自动降级。
 > - **状态 schema v2**：`state.json` 带 `schemaVersion: 2`；启动/同步/导入旧 state 时自动迁移（详见「状态迁移」）。
 > - **控制台**：`src/console.js`（HTTP API + SSE）+ `src/console-ui/`（深色高端前端，`index.html` / `app.css` / `app.js`）。
@@ -31,7 +31,7 @@ npm test                  # 全部单测（259 用例，不写生产 .state）
 
 | 通道 | 规范 id | 类型 | 自动降级 | 视觉 | 内置联网 | 说明 |
 | --- | --- | --- | --- | --- | --- | --- |
-| AMD GPU Cloud | `amd` | API | ✅ 唯一 | ✅ | ❌ | 默认主通道；`DeepSeek-V4.1-Flash`（默认主模型）+ `GLM-5.3-Flash`（默认自动降级） |
+| AMD GPU Cloud | `amd` | API | ✅ 唯一 | ✅ | ❌ | 默认主通道；`GLM-5.3-Flash`（默认主模型）+ `DeepSeek-V4.1-Flash → Hy4.1-flash`（默认自动降级链） |
 | GLM 网页版 | `chatglm` | Web | ❌ 仅手动 | ✅ | ✅（可关） | chatglm.cn 网页协议；`XCAI_CHATGLM_MODEL` 默认 `glm-5.4` |
 | 千问国内版 | `qianwen-web` | Web | ❌ 仅手动 | ✅ | ❌ | qianwen.com；`npm run qianwen:login` 导出 Cookie |
 | 腾讯元宝 | `yuanbao-web` | Web | ❌ 仅手动 | ✅ | ❌ | DeepSeek 思考模式；`npm run yuanbao:login` 导出签名头快照 |
@@ -41,15 +41,35 @@ npm test                  # 全部单测（259 用例，不写生产 .state）
 ### AMD GPU Cloud（默认主通道）
 
 1. 在 [AMD GPU Cloud](https://developer.amd.com.cn) 创建 API Key，写入 `.env` 的 `XCAI_AMD_API_KEY`（旧变量 `HY4_API_KEY` / `XCAI_HY4_API_KEY` 仍只读兼容；`XCAI_AMD_BASE` 默认 `https://developer.amd.com.cn/radeon/api/v1`）。
-2. **主模型**：`XCAI_MODEL=DeepSeek-V4.1-Flash`（默认）。`GLM-5.3-Flash` 也可用 `XCAI_MODEL` 或控制台按群手动设为主模型。
-3. **自动降级**：`XCAI_AMD_FALLBACK_MODELS=GLM-5.3-Flash`。主模型 429/鉴权失败/超时/5xx/网络异常时自动用同一 Key 顶一轮，回复会在控制台聊天记录里标「降级回答 · 模型名」，并记为降级补记并入主模型下一轮上下文。若降级链与主模型同名则自动跳过。
+2. **主模型**：`XCAI_MODEL=GLM-5.3-Flash`（默认）。`DeepSeek-V4.1-Flash` / `Hy4.1-flash` 也可用 `XCAI_MODEL` 或控制台按群手动设为主模型。
+3. **自动降级**：`XCAI_AMD_FALLBACK_MODELS=DeepSeek-V4.1-Flash,Hy4.1-flash`（GLM-5.3-Flash 主模型繁忙时先 DS、再最后兜底 Hy4.1-flash）。主模型 429/模型满载/鉴权失败/超时/5xx/网络异常时自动用同一 Key 顶一轮，回复会在控制台聊天记录里标「降级回答 · 模型名」，并记为降级补记并入主模型下一轮上下文（只记真正的回答，工具调用/沉默不记）。若降级链与主模型同名则自动跳过。
+   - **模型满载（at capacity）快速降级**：HTTP 429 里带 `Model 'xxx' is at capacity` / `overloaded` 时归为 `capacity`——不重试、不睡退避、不暂停共享限流器，立刻改走降级模型（多候选模型时直接换下一个候选）。
+   - **降级粘性窗口**（`XCAI_AMD_FALLBACK_STICKY_MS`，默认 90s）：降级成功后该群在窗口内直接走降级模型，不再每轮先去撞繁忙的主模型（实测 DeepSeek 满载时每轮白等几十秒才报 429，连工具续问也要再等一遍）；主模型恢复、窗口到期后自动切回。日志按**实际回复的模型**记账（`← 降级 AMD GLM-5.3-Flash …`），不再把降级回复的耗时/字数记成主模型。
 4. **限流器**（`src/api-limiter.js`）：同一 Key 的请求按 FIFO 排队，默认并发 1、最小间隔 800ms；收到 429 时解析 `Retry-After` / AMD 报错里的 `retry in N seconds`，暂停整条通道（主模型 + 降级共享同一个 `ApiLimiter` 实例），短等待（≤5s）带抖动重试，长等待抛给上层走自动降级或会话冷却。
+### 工具/文字交错、引用、清群与覆盖面（2026-12-27）
+
+- **工具调用与文字按序交错**：模型一次回复里可以写「文字 → 工具 → 文字 → 工具 → 文字」。程序把每段文字按出现位置立即发到群里、按顺序执行工具；全部工具结果连同已发文字一起喂回模型继续（群里看不到任何工具调用/结果，提示词也反复强调群友只看得到正文）。工具参数只吃该工具需要的词/一行，后面紧跟的话作为正文，不再吞进参数。
+- **引用消息**：入站 `metadata.quote`（或 `<quote>` 元素）转成 `[引用 #id 发送者：原话]`，缺 preview 时从本群消息缓存/Bot API 补全；出站 `<quote/>`（引当前回复的那条）或 `<quote id="消息ID"/>` 自动补 `sender_name`/`preview`；工具 `:[>quote消息ID 内容` 直接发引用回复。
+- **失效群彻底清理**：收到群删除 / 机器人被移出（`bot.removed`、`group.bot.removed`、`group.member.removed` 机器人自己等）→ 删除该群所有本地数据（state.sessions 各平台 dialog、groupSettings、messageCursors、lastIds、welcomed、内存 Session、groups.json 资料），并写 `state.deletedConversations` 墓碑（状态同步按墓碑剔除，防远端复活）。仅被停用（`bot.disabled`/`group.bot.disabled`）只标记不可用、保留数据。启动后 2.5s 会扫描本地存过但不在机器人会话清单里的群：用户只读接口确认「群已删除」或「群还在但机器人不在成员里」→ 清理；确认仅停用 → 保留。
+- **账号等级 ≠ 群等级**：消息转写把群等级放在发送者后面 `#消息ID 昵称(#用户ID)[群等级:Lv.X]：内容`（没有就不带；不再贴在消息末尾，免得和正文/表情回应混在一起），消息末尾只留 `[头衔:… · 表情回应 … · 精华消息 · 已撤回]` 这类附加状态；成员/搜索输出 `群等级` 与 `账号等级` 两个字段；`:[>search账号等级` 查全站账号等级榜/某人/规则。
+- **引用/红包/改消息工具**：`:[>message消息ID` 查单条；`:[>edit消息ID 按钮ID label=... disabled=true variant=...` 只改自己消息的按钮（Bot API 唯一内容修改入口，改文本只能 recall 重发）；`:[>unreact消息ID 表情`；红包消息显示 `[红包 拼手气 5个 红包ID:88]`，但 Bot API 没有领/发红包接口，机器人只能看到、不能领。
+- **拟人化出站清洗**：每个段落（换行分隔）结尾的「。」自动去掉（段内句号保留、代码块/引用不动）；清掉「根据搜索结果/我调用了工具查到」这类机械开头；提示词明确禁止用 Markdown 列表/表格念资料、禁止提工具/系统。
+- **节流默认活跃期** 改为 6 分 7 秒（367000ms）。
+
+### 会话记忆、节流与消息可见性
+
+- **每群「模型最近看到过的消息 id」游标**（`state.messageCursors[群号]`）：按数字大小比较（KukeChat 消息 id 全局单调递增），首轮/重建会话时只注入 id 大于游标的历史消息，正在 pending 里的消息不重复进历史；模型成功看到一批消息后才推进游标。**清空记忆**（控制台「清空记忆」/ `resetSessionMemory`）会先把游标推进到当前最新消息 id，再换新后端——之后发消息不会再把旧聊天记录补回来。每群独立、只增不减，状态同步/合并时按群取较大值。
+- **低活跃群节流模式**（`throttleEnabled`，默认开启；每群独立状态机）：冷清群的消息先攒着不发请求；满足任一条件才响应——① 1 分钟（`throttleBurstWindowMs`）内累计 ≥2 条（`throttleBurstCount`）真人消息；② 消息里有 `XCAI`/`xcai`/机器人名字样（或 `<at id="机器人ID"/>`）；③ 直接交互（进群、戳一戳、按钮点击、控制台模拟发言）；④ 群里最近一条消息是 XCAI 自己发的，且不超过 **30 分钟**（`throttleFollowupWindowMs = 1800000`，像群友在接 XCAI 的话，与 6 分 7 秒的活跃期无关联）。响应后进入活跃期，连续 **6 分 7 秒**（`throttleIdleMs = 367000`）没有真人消息就自动回到节流模式。A 群的活跃期/累积不影响 B 群。
+- **2 秒滑动防抖合批**（`batchMs` 默认 2000）：每收到一条新消息就把计时器重置为 2 秒，直到安静 2 秒才把这一串消息按原格式（每条 `#id 昵称(#用户ID)[群等级:Lv.X]：内容`，无群等级则不带方括号）一起交给模型；`batchMaxWaitMs`（默认 30s，0=不限）防止刷屏饿死。
+- **回应/撤回/成员变动对模型可见**：`message.reaction.updated` 会算出谁给哪条消息新增/取消了什么表情（机器人自己的消息会附上原话摘要），连同 `message.recalled`、成员退群/被移出/禁言/角色变化一起，作为**静默 `<系统事件>` 背景提示**攒进本群 pending——不单独触发模型请求，等下一次真正的回复一起带过去（只有静默提示时不会烧请求）。快照与提示都按群隔离。
+
 5. **思考档位映射**（2026-12 探测锁定，`providers.js:reasoningParamsForModel`）：
 
 | 模型 | `fast`（默认） | `deep` | `max` |
 | --- | --- | --- | --- |
 | DeepSeek-V4.1-Flash | 不传 reasoning 参数 | `reasoning_effort: "high"` | `reasoning_effort: "max"` |
 | GLM-5.3-Flash | `reasoning_effort: "low"` | `reasoning_effort: "high"` | `reasoning_effort: "max"` |
+| Hy4.1-flash | 不传 reasoning 参数 | `reasoning_effort: "high"` | `reasoning_effort: "max"` |
 | 其它自定义 AMD 模型 | 不传 | `"high"` | `"max"` |
 
 6. **视觉**：群友发图时下载原图，以 `image_url` data URL 内联到本轮 user 消息（`src/openai-compat.js: buildImageContentParts / attachImagesToMessages`）；对话历史 `dialog` 只落盘纯文本，不存 base64。自动降级时图片也会随消息一起带给视觉降级模型。
@@ -74,8 +94,9 @@ npm test                  # 全部单测（259 用例，不写生产 .state）
 | `XCAI_AMD_API_KEY` | （空） | **AMD GPU Cloud API Key（默认主通道）**；别名 `HY4_API_KEY` / `XCAI_HY4_API_KEY` 只读兼容 |
 | `XCAI_AMD_BASE` | `https://developer.amd.com.cn/radeon/api/v1` | AMD API Base；别名 `XCAI_HY4_BASE` 只读兼容 |
 | `XCAI_MAIN_PROVIDER` | `amd` | 主模型提供方：`amd` / `chatglm` / `qianwen-web` / `yuanbao-web` |
-| `XCAI_MODEL` | `DeepSeek-V4.1-Flash` | AMD 全局主模型（`DeepSeek-V4.1-Flash` 或 `GLM-5.3-Flash`） |
-| `XCAI_AMD_FALLBACK_MODELS` | `GLM-5.3-Flash` | 自动降级模型链（仅 AMD API 模型，逗号分隔，按顺序尝试） |
+| `XCAI_MODEL` | `GLM-5.3-Flash` | AMD 全局主模型（`GLM-5.3-Flash` / `DeepSeek-V4.1-Flash` / `Hy4.1-flash`） |
+| `XCAI_AMD_FALLBACK_MODELS` | `DeepSeek-V4.1-Flash,Hy4.1-flash` | 自动降级模型链（仅 AMD API 模型，逗号分隔，按顺序尝试） |
+| `XCAI_AMD_FALLBACK_STICKY_MS` | `90000` | 降级粘性窗口（ms）：降级成功后窗口内该群直接走降级模型，不再先撞繁忙主模型；`0` = 关闭 |
 | `XCAI_THINKING` | `fast` | 默认思考档位：`fast`（最低，默认）/ `deep` / `max` |
 | `XCAI_AMD_TIMEOUT` | `120000` | AMD 单次请求超时（ms） |
 | `XCAI_AMD_CONCURRENCY` | `1` | AMD 同一 Key 最大并发（主模型 + 降级共享） |
@@ -88,7 +109,8 @@ npm test                  # 全部单测（259 用例，不写生产 .state）
 | `XCAI_QIANWEN_*` | — | 千问国内版凭证（可选，`npm run qianwen:login`） |
 | `XCAI_YUANBAO_*` | — | 腾讯元宝凭证（可选，`npm run yuanbao:login`） |
 | `XCAI_ECHO_LIMIT` / `XCAI_ECHO_WINDOW_MS` | `6` / `300000` | 自主续发条数上限 / 时间窗 |
-| `XCAI_BATCH_MS` / `XCAI_MULTI_MSG_DELAY_MS` | `400` / `300` | 消息合批窗口 / 多条气泡间隔 |
+| `XCAI_BATCH_MS` / `XCAI_BATCH_MAX_WAIT_MS` / `XCAI_MULTI_MSG_DELAY_MS` | `2000` / `30000` / `300` | 防抖等待（每来一条新消息重新等 2s，直到安静才一起提交）/ 整批最长等待（防刷屏饿死）/ 多条气泡间隔 |
+| `XCAI_THROTTLE` / `XCAI_THROTTLE_IDLE_MS` / `XCAI_THROTTLE_BURST_WINDOW_MS` / `XCAI_THROTTLE_BURST_COUNT` / `XCAI_THROTTLE_FOLLOWUP_WINDOW_MS` | `true` / `367000` / `60000` / `2` / `1800000` | 低活跃群节流：默认开启；1 分钟内 ≥2 条 / 含 XCAI 字样 / 直接交互 / 群友在接 XCAI 上一条消息（30 分钟内且群里最近一条是 XCAI 发的）才响应；活跃期 6 分 7 秒无消息回到节流（每群独立状态） |
 | `XCAI_RATE_LIMIT_COOLDOWN_MS` / `XCAI_RATE_LIMIT_MAX_COOLDOWN_MS` | `60000` / `1800000` | 网页通道限流冷却基数与上限 |
 | `XCAI_CONSOLE_PORT` / `XCAI_CONSOLE_HOST` / `XCAI_CONSOLE_PASSWORD` | `0`（关）/ `127.0.0.1` / 随机 | 本地运行期控制台 |
 | `XCAI_STATE_DIR` | `./.state` | 状态目录（`state.json`、`runtime.json`、`groups.json`、凭证缓存等） |
@@ -159,8 +181,8 @@ npm test                  # 全部单测（259 用例，不写生产 .state）
   - AMD 槽位：`platformSessions['amd|<model>'] = {provider:'amd', model, dialog:[…最近40条], updatedAt}`。
 - 旧状态迁移（`src/state-migrate.js`，纯函数、幂等；加载、合并（`statesync.mergeStates`）、控制台导入都会走）：
   - `platformSessions` 里的旧版 `zai|*` / `hy4|*`（以及其它指向 amd 的非规范别名）槽位**一律丢弃**；规范的 `amd|*` 槽位保留；
-  - `sessions[*].aiProvider` 为旧别名 → `amd`，旧模型（`Hy4-flash`、`glm-4.7-flash` 等）→ `DeepSeek-V4.1-Flash`；`platformSessions` 里旧模型的 amd 槽位 `amd|Hy4-flash` 之类的 dialog 也一并清理；
-  - `groupSettings[*].provider` 为旧别名 → `amd`，旧模型 → `DeepSeek-V4.1-Flash`（思考档位保留）；
+  - `sessions[*].aiProvider` 为旧别名 → `amd`，旧模型（`Hy4-flash`、`glm-4.7-flash` 等）→ 默认 `GLM-5.3-Flash`；`platformSessions` 里旧模型的 amd 槽位 `amd|Hy4-flash` 之类的 dialog 也一并清理；
+  - `groupSettings[*].provider` 为旧别名 → `amd`，旧模型 → `GLM-5.3-Flash`（思考档位保留）；
   - 旧的 `qwenChatId` / `qwenParentId` 等遗留字段清理。
 - 每群模型切换：槽位按「`平台|模型`」独立保存，切走再切回/重启后能续接各自平台的会话；AMD 两个模型之间也是独立槽位。
 
@@ -185,7 +207,7 @@ npm test                  # 全部单测（259 用例，不写生产 .state）
 | `avatar` | **把某人的头像直接发到群里**（按昵称/用户名/用户ID/CCW号自动找到并发送；也接受直接图片 URL）。一步到位，不用模型自己拼链接 |
 | `user` | 查一个人的完整资料（昵称/用户名/ID 都行）：头像链接、在线、正在做、等级、简介/头衔/签名/位置/兴趣、CCW 号/主页/粉丝/作品/获赞/浏览、风纪委员、注册时间；本群成员附带群内角色/头衔/等级 |
 | `ccw` | 查某人的 CCW 社区名片：正在玩/创作什么、好友关系、共同好友/群数、CCW 数据 |
-| `search` | **统一搜索入口**：`:[>search类型:关键词`。类型：`用户` `成员` `群` `消息`（支持 `图片:` 等类别前缀与 `@用户ID/昵称` 发送者过滤）`动态`（热门+最新）`话题` `机器人` `组队` `学生` `帖子` `表情`；省略类型=综合搜站内用户+动态+CCW 学生/帖子 |
+| `search` | **统一搜索入口**：`:[>search类型:关键词`。类型：`用户` `成员` `群` `消息`（支持 `图片:` 等类别前缀与 `@用户ID/昵称` 发送者过滤）`动态`（热门+最新；`动态详情动态ID` 看全文+评论摘录）`话题` `机器人` `组队`（留空还带统计/当前活动/技能分布）`学生` `帖子` `表情` `作品`（标题搜；留空=热门；`作品作者:昵称` 看某作者作品；`作品精选`/`作品潜力` 看 CCW 榜单）`作品详情`（作品号看全资料+热门评论）`作品评论`（作品号看评论）`创作者`（别名 `大佬`）`推荐作者` `星球`（CCW 话题圈）`热词` `社区` `上下文消息ID`（前后各 6 条）`精华` `公告` `站公告` `排行榜`（群活跃/等级/发言/签到 + 今日/本周/本月）`账号等级`（全站账号等级榜/某人账号等级/规则；与群等级是两套）`任务` `收藏` `礼物` `商品` `签到` `文件` `群表情` `聊天记录`（全局跨群搜索）；省略类型=综合搜站内用户+动态+CCW 学生/帖子/作品。**参数清洗**：只取纯关键词（去括号备注/整句解释、引号保留空格、按上游上限截断——组队 80 / 用户·群·消息 100），`<em>` 高亮标签统一清除 |
 | `getOnlineUsers` | 全平台在线用户：人数 + 名单（id、昵称、用户名、头衔、状态、等级、CCW 号、是否机器人） |
 | `groupInfo` / `members` / `history` / `files` | 本群信息 / 成员名单（含用户名、等级、CCW 号、简介）/ 最近记录 / 群文件搜索 |
 | `stickers` | 找表情包统一入口：本群自定义表情 + 收藏 + CCW 社区表情（返回图片直链，配 `sendSticker` 发群） |
@@ -194,7 +216,7 @@ npm test                  # 全部单测（259 用例，不写生产 .state）
 | `thinking` / `getTime` / `runPython` | 调整自身思考档位 / 获取基准时间 / 执行 Python |
 
 **给模型的丰富上下文**
-- 每条群消息以 `#消息ID 昵称(#用户ID)：内容` 呈现（回显/自己是 `XCAI：…`），模型可以直接拿用户 ID 调 `avatar`/`user`/`ccw`/`mute`，拿消息 ID 调 `react`/`recall`。
+- 每条群消息以 `#消息ID 昵称(#用户ID)[群等级:Lv.X]：内容` 呈现（没有群等级就不带方括号；回显/自己是 `#id XCAI：内容`），模型可以直接拿用户 ID 调 `avatar`/`user`/`ccw`/`mute`，拿消息 ID 调 `react`/`recall`；翻聊天记录/上下文/历史注入同样把 `[群等级]` 放在发送者后面。
 - `group.member.joined` 进群事件会先用 Bot API `GET /bot-api/users/{id}` 查出**昵称、用户名、账号等级、头衔、状态、简介、签名、位置、兴趣、CCW 号/昵称/粉丝/作品/获赞、是否机器人、生日**，再包装成 `<系统事件>`（`_systemEvent`，不会当真人消息）交给模型；按钮交互事件同样附带点击者的资料摘要。
 - 没有 KukeChat 用户令牌（`XCAI_KUKE_USERNAME/PASSWORD` 或 `XCAI_KUKE_USER_TOKEN`）时：`user`/`avatar`/`ccw` 走 Bot API（本群成员可用），`search用户` 退化到本群成员，`search消息` 退化到最近 100 条本地筛选；其余社区搜索给出「需要用户令牌」的可读提示，不会崩也不会编造。
 
@@ -267,11 +289,13 @@ npm test
 ```
 
 - 用例全部使用 `test/.state` 临时目录与 `XCAI_IGNORE_RUNTIME=1`，`NODE_TEST_CONTEXT` 下 `.env` 里的真实 AI Key / 模型 / 主提供方配置不会注入测试进程，**绝不写生产 `.state/state.json`**。
-- `test/amd.test.mjs`：思考映射、图片内联、429 退避/暂停/上限抛错、401 熔断、多模型接力、AmdBackend 多轮/视觉/回滚、主通道端到端与自动降级、控制台模型目录与连通性测试。
+- `test/amd.test.mjs`：思考映射、图片内联、429 退避/暂停/上限抛错、401 熔断、多模型接力、AmdBackend 多轮/视觉/回滚、主通道端到端与自动降级、capacity 429 快速降级与粘性降级窗口、默认模型/降级链（GLM → DS → Hy4.1-flash）、控制台模型目录与连通性测试。
+- `test/session-features.test.mjs`：每群 lastSeenMessageId 游标与真正的清空记忆、低活跃群节流（触发条件/活跃期/6 分 7 秒回落/群隔离）、2 秒滑动防抖合批与最长等待、点赞/撤回/成员变动静默可见、降级链接力（GLM→DS→Hy4.1-flash）。
+- `test/advanced-features.test.mjs`：工具/文字交错解析与按序发送、引用补全与 `<quote>`、失效群扫描与彻底清数据（墓碑防同步复活）、按会话剔除主模型的降级链、切模型补最近群聊、搜索新分页、群等级/账号等级区分（群等级放发送者后、不贴消息末尾）、红包可见但不可领、edit/unreact/message 工具、拟人化清洗。
 - `test/providers.test.mjs`：注册表/别名、思考别名、`ApiLimiter`、`parseRetryAfterMs`、`migrateState`、配置 schema、`GroupProfiles`。
 - `test/config-schema.test.mjs`：配置热更新与 `runtime.json`、schema 校验、旧 state 加载/导入迁移、AST 守卫（运行期/前端无旧提供方字样）、`.env` 测试隔离、`RUNTIME_CONFIG_KEYS`。
 - `test/fallback.test.mjs`：网页主模型 429 → AMD 自动降级（能力画像正确、图片随行、降级补记、观测数据）、降级也失败走冷却。
-- `test/tools-search.test.mjs` / `test/tools-live.test.mjs`：`avatar` / `user` / `ccw` / `search`（统一搜索、消息 @发送者、无令牌退化）、消息带用户 ID、进群事件资料、会话可用性（连续 404 计数/冷却/恢复/列表清单/「重新检测」）。
+- `test/tools-search.test.mjs` / `test/tools-live.test.mjs`：`avatar` / `user` / `ccw` / `search`（统一搜索、消息 @发送者、无令牌退化、关键词参数清洗、CCW 作品/作者作品/创作者/热词/社区总览）、消息带用户 ID、进群事件资料、会话可用性（连续 404 计数/冷却/恢复/列表清单/「重新检测」）。
 - `test/console.test.mjs` / `test/bot.test.mjs` / `test/prompt.test.mjs` / `test/context.test.mjs` / `test/thinking.test.mjs` / `test/qianwen.test.mjs` / `test/yuanbao.test.mjs` 等原有覆盖同步更新。
 
 ---

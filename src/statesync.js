@@ -22,6 +22,25 @@ function ts(v) {
   return Number.isFinite(n) ? n : 0;
 }
 
+/** 删除墓碑：cids 里记录的时间戳取较大值，合并后把已删群从其它字段里彻底剔除，防止远端旧状态把它复活 */
+function mergeTombstones(a = {}, b = {}) {
+  const out = {};
+  for (const src of [a || {}, b || {}]) {
+    for (const [cid, at] of Object.entries(src)) {
+      const t = Number(at) || 0;
+      if (!cid || !t) continue;
+      if (!out[cid] || t > out[cid]) out[cid] = t;
+    }
+  }
+  return out;
+}
+
+function stripDeleted(map = {}, tombstones = {}) {
+  const out = {};
+  for (const [k, v] of Object.entries(map || {})) if (!tombstones[k]) out[k] = v;
+  return out;
+}
+
 /** 单个群会话条目：选「更有价值」的一份（有 GLM 会话 id 优先，其次更新时间较新） */
 function pickSession(a, b, preferLocal) {
   const sa = a && typeof a === 'object' ? a : {};
@@ -72,6 +91,8 @@ export function mergeStates(local = {}, remote = {}) {
   const b = migrateState(remote && typeof remote === 'object' ? remote : {});
   const merged = {};
   merged.schemaVersion = SCHEMA_VERSION;
+  const tombstones = mergeTombstones(a.deletedConversations, b.deletedConversations);
+  merged.deletedConversations = tombstones;
 
   // welcomed 并集
   const welcomed = {};
@@ -80,7 +101,7 @@ export function mergeStates(local = {}, remote = {}) {
       if (!welcomed[k] || ts(v) < ts(welcomed[k])) welcomed[k] = v;
     }
   }
-  merged.welcomed = welcomed;
+  merged.welcomed = stripDeleted(welcomed, tombstones);
 
   // lastIds 取大
   const lastIds = {};
@@ -93,7 +114,19 @@ export function mergeStates(local = {}, remote = {}) {
       else if (ts(v) === 0 && ts(cur) === 0 && String(v)) lastIds[k] = v;
     }
   }
-  merged.lastIds = lastIds;
+  merged.lastIds = stripDeleted(lastIds, tombstones);
+
+  // messageCursors（每群「模型最近看到过的消息 id」）：按群取较大值，只增不减
+  const messageCursors = {};
+  for (const src of [b.messageCursors || {}, a.messageCursors || {}]) {
+    for (const [k, v] of Object.entries(src)) {
+      const nv = Number(v);
+      if (!Number.isFinite(nv) || nv <= 0) continue;
+      const cur = Number(messageCursors[k]) || 0;
+      if (nv > cur) messageCursors[k] = Math.floor(nv);
+    }
+  }
+  merged.messageCursors = stripDeleted(messageCursors, tombstones);
 
   // sessions 逐群合并
   const sessions = {};
@@ -101,7 +134,7 @@ export function mergeStates(local = {}, remote = {}) {
   for (const id of ids) {
     sessions[id] = pickSession((a.sessions || {})[id], (b.sessions || {})[id], true);
   }
-  merged.sessions = sessions;
+  merged.sessions = stripDeleted(sessions, tombstones);
 
   // 每群模型设置：同一群两份都有时取 updatedAt 较新的（并列本地优先）
   const groupSettings = {};
@@ -112,7 +145,7 @@ export function mergeStates(local = {}, remote = {}) {
     if (!gb) { groupSettings[id] = { ...ga }; continue; }
     groupSettings[id] = ts(ga.updatedAt) >= ts(gb.updatedAt) ? { ...gb, ...ga } : { ...ga, ...gb };
   }
-  merged.groupSettings = groupSettings;
+  merged.groupSettings = stripDeleted(groupSettings, tombstones);
 
   merged.promptHash = a.promptHash || b.promptHash || '';
   merged.updatedAt = new Date().toISOString();

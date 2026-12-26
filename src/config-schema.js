@@ -6,7 +6,7 @@
  *  - readonly: 只读环境/凭证信息，只展示（密钥只回传脱敏后的 last4 提示，绝不回传明文）
  */
 import {
-  AMD_CATALOG, AMD_DEFAULT_MODEL, AMD_FALLBACK_MODEL, AMD_DEFAULT_BASE,
+  AMD_CATALOG, AMD_DEFAULT_MODEL, AMD_FALLBACK_CHAIN, AMD_DEFAULT_BASE,
   PROVIDERS, PROVIDER_IDS, providerLabel, normalizeProviderId,
 } from './providers.js';
 import { qianwenModelLabel } from './qianwen-web.js';
@@ -29,7 +29,7 @@ export const EDITABLE_FIELDS = [
     key: 'model', section: 'model', label: 'AMD 全局主模型', type: 'select',
     options: AMD_CATALOG.map((m) => ({ value: m, label: m })),
     default: AMD_DEFAULT_MODEL, source: 'XCAI_MODEL',
-    help: '主提供方为 AMD 时使用的模型。DeepSeek-V4.1-Flash 响应快、综合最稳（默认）；GLM-5.3-Flash 也可手动选为主模型。',
+    help: '主提供方为 AMD 时使用的模型。GLM-5.3-Flash 响应快、当前默认；DeepSeek-V4.1-Flash 请求量大易繁忙；Hy4.1-flash 仅作最后兜底。',
   },
   {
     key: 'thinking', section: 'model', label: '默认思考档位', type: 'select',
@@ -40,8 +40,13 @@ export const EDITABLE_FIELDS = [
   {
     key: 'amdFallbackModels', section: 'model', label: '自动降级模型链', type: 'tags',
     suggestions: [...AMD_CATALOG], minItems: 1, maxItems: 6,
-    default: [AMD_FALLBACK_MODEL], source: 'XCAI_AMD_FALLBACK_MODELS',
-    help: '主模型限流/异常时按顺序顶上的 AMD API 模型，只允许 AMD 模型（网页通道不参与自动降级）。默认 GLM-5.3-Flash。',
+    default: [...AMD_FALLBACK_CHAIN], source: 'XCAI_AMD_FALLBACK_MODELS',
+    help: '主模型限流/异常时按顺序顶上的 AMD API 模型（只允许 AMD 模型，网页通道不参与自动降级）。默认 DeepSeek-V4.1-Flash → Hy4.1-flash；与主模型同名的会被自动跳过。',
+  },
+  {
+    key: 'amdFallbackStickyMs', section: 'model', label: '降级粘性窗口', type: 'number',
+    unit: 'ms', min: 0, max: 600000, step: 5000, default: 90000, source: 'XCAI_AMD_FALLBACK_STICKY_MS',
+    help: '降级成功后，该群接下来这段时间直接走降级模型，不再每轮先撞一次繁忙的主模型（0 = 关闭：每轮都先试主模型）。',
   },
   {
     key: 'amdTimeout', section: 'model', label: 'AMD 请求超时', type: 'number',
@@ -88,14 +93,44 @@ export const EDITABLE_FIELDS = [
 
   // ---- 群聊行为 ----
   {
-    key: 'batchMs', section: 'reply', label: '消息合批窗口', type: 'number',
-    unit: 'ms', min: 0, max: 10000, step: 50, default: 400, source: 'XCAI_BATCH_MS',
-    help: '同一波消息（例如「文字 + 图片」拆成两条事件）攒多久一起交给模型；0 = 关闭。',
+    key: 'batchMs', section: 'reply', label: '消息防抖窗口（每条消息等待）', type: 'number',
+    unit: 'ms', min: 0, max: 10000, step: 100, default: 2000, source: 'XCAI_BATCH_MS',
+    help: '每收到一条消息就再等这么久，看有没有后续消息（有就重新计时），直到安静这么久才一起交给模型；0 = 关闭。',
+  },
+  {
+    key: 'batchMaxWaitMs', section: 'reply', label: '防抖最长等待', type: 'number',
+    unit: 'ms', min: 0, max: 120000, step: 1000, default: 30000, source: 'XCAI_BATCH_MAX_WAIT_MS',
+    help: '一直有新消息时整批最多攒多久（防刷屏饿死）；0 = 不限（一直等到安静）。',
   },
   {
     key: 'multiMsgDelayMs', section: 'reply', label: '多条气泡间隔', type: 'number',
     unit: 'ms', min: 0, max: 10000, step: 50, default: 300, source: 'XCAI_MULTI_MSG_DELAY_MS',
     help: '模型用 <msg/> 连发多条时，气泡之间的停顿。0 = 立刻连发。',
+  },
+  {
+    key: 'throttleEnabled', section: 'reply', label: '低活跃群节流模式', type: 'boolean',
+    default: true, source: 'XCAI_THROTTLE',
+    help: '冷清群默认节流：消息先攒着不发请求，1 分钟内够 2 条 / 消息里叫到 XCAI / 直接交互才响应；热闹起来后正常响，6 分 7 秒没消息回到节流。每个群独立计算。',
+  },
+  {
+    key: 'throttleIdleMs', section: 'reply', label: '节流活跃期时长', type: 'number',
+    unit: 'ms', min: 0, max: 3600000, step: 10000, default: 367000, source: 'XCAI_THROTTLE_IDLE_MS',
+    help: '响应后进入活跃期；连续这么久没有新的真人消息就回到节流模式（默认 6 分 7 秒 = 367000ms）。',
+  },
+  {
+    key: 'throttleBurstWindowMs', section: 'reply', label: '节流频率窗口', type: 'number',
+    unit: 'ms', min: 1000, max: 600000, step: 1000, default: 60000, source: 'XCAI_THROTTLE_BURST_WINDOW_MS',
+    help: '在这个时间窗口内累计到足够条数的真人消息就会脱离节流（默认 1 分钟）。',
+  },
+  {
+    key: 'throttleBurstCount', section: 'reply', label: '节流触发条数', type: 'number',
+    unit: '条', min: 1, max: 50, step: 1, default: 2, source: 'XCAI_THROTTLE_BURST_COUNT',
+    help: '窗口内累计多少条真人消息触发响应（默认 2 条）。',
+  },
+  {
+    key: 'throttleFollowupWindowMs', section: 'reply', label: '接话窗口（群里最近一条是 XCAI 发的）', type: 'number',
+    unit: 'ms', min: 0, max: 86400000, step: 60000, default: 1800000, source: 'XCAI_THROTTLE_FOLLOWUP_WINDOW_MS',
+    help: '即便在节流模式，只要群里最近一条消息是机器人自己发的、且在这个时间内（默认 30 分钟），群友发话就当作在回复 XCAI，直接响应。0 = 关闭。',
   },
   {
     key: 'echoLimit', section: 'reply', label: '自主续发上限', type: 'number',
@@ -193,7 +228,7 @@ export function buildConfigView(bot, { generated = false } = {}) {
   }
   editable.model = c.model || AMD_DEFAULT_MODEL;
   editable.amdFallbackModels = Array.isArray(c.amdFallbackModels) && c.amdFallbackModels.length
-    ? [...c.amdFallbackModels] : [AMD_FALLBACK_MODEL];
+    ? [...c.amdFallbackModels] : [...AMD_FALLBACK_CHAIN];
   editable.chatglmNetworking = c.chatglmNetworking !== false;
   editable.thinking = c.thinking || 'fast';
 
@@ -222,7 +257,7 @@ export function buildConfigView(bot, { generated = false } = {}) {
     },
     amdFallbackEnv: {
       value: (editable.amdFallbackModels || []).join(' → '), ready: true,
-      note: bot.fallback ? `已生效（${bot.fallback.models.join(' → ')}）` : (mainProv === 'amd' && !(editable.amdFallbackModels || []).some((m) => m !== c.model) ? '降级链与主模型重复，未启用' : '未启用（缺 AMD Key）'),
+      note: bot.fallback ? `已生效（${bot.fallback.models.join(' → ')}）` : (mainProv === 'amd' && !(editable.amdFallbackModels || []).some((m) => m !== c.model) ? '降级链与主模型重复，未启用（默认链应为 DeepSeek-V4.1-Flash → Hy4.1-flash）' : '未启用（缺 AMD Key）'),
     },
     chatglmRefreshToken: {
       ready: Boolean(refreshToken || cookieStr),

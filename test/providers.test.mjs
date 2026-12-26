@@ -22,14 +22,14 @@ import {
 import { GroupProfiles } from '../src/group-profiles.js';
 
 // ------------------------------------------------------------------ providers
-test('providers：规范提供方只有 amd / chatglm / qianwen-web / yuanbao-web；AMD 目录只有两个模型', () => {
+test('providers：规范提供方只有 amd / chatglm / qianwen-web / yuanbao-web；AMD 目录为 GLM + DS + Hy4.1-flash', () => {
   assert.deepEqual(PROVIDER_IDS, ['amd', 'chatglm', 'qianwen-web', 'yuanbao-web']);
-  assert.deepEqual(AMD_CATALOG, ['DeepSeek-V4.1-Flash', 'GLM-5.3-Flash']);
-  assert.equal(AMD_DEFAULT_MODEL, 'DeepSeek-V4.1-Flash');
-  assert.equal(AMD_FALLBACK_MODEL, 'GLM-5.3-Flash');
+  assert.deepEqual(AMD_CATALOG, ['GLM-5.3-Flash', 'DeepSeek-V4.1-Flash', 'Hy4.1-flash']);
+  assert.equal(AMD_DEFAULT_MODEL, 'GLM-5.3-Flash');
+  assert.equal(AMD_FALLBACK_MODEL, 'DeepSeek-V4.1-Flash');
   assert.equal(AMD_DEFAULT_BASE, 'https://developer.amd.com.cn/radeon/api/v1');
-  assert.equal(PROVIDERS.amd.defaultModel, 'DeepSeek-V4.1-Flash');
-  assert.deepEqual(PROVIDERS.amd.fallbackModels, ['GLM-5.3-Flash']);
+  assert.equal(PROVIDERS.amd.defaultModel, 'GLM-5.3-Flash');
+  assert.deepEqual(PROVIDERS.amd.fallbackModels, ['DeepSeek-V4.1-Flash', 'Hy4.1-flash']);
   assert.equal(PROVIDERS.amd.autoFallback, true);
   assert.equal(PROVIDERS.amd.vision, true);
   assert.equal(PROVIDERS.amd.builtinNetworking, false);
@@ -197,16 +197,16 @@ test('migrateState：schema v2 迁移丢旧槽位、归一 aiProvider/aiModel/gr
   const out = migrateState(legacy);
   assert.equal(out.schemaVersion, SCHEMA_VERSION);
   assert.equal(out.schemaVersion, 2);
-  // g1: 旧 hy4 槽位丢弃，aiProvider → amd，旧模型 → DeepSeek-V4.1-Flash；规范槽位保留
+  // g1: 旧 hy4 槽位丢弃，aiProvider → amd，旧模型 → 默认 GLM-5.3-Flash；规范槽位保留
   assert.equal(out.sessions.g1.aiProvider, 'amd');
-  assert.equal(out.sessions.g1.aiModel, 'DeepSeek-V4.1-Flash');
+  assert.equal(out.sessions.g1.aiModel, 'GLM-5.3-Flash');
   assert.equal(out.sessions.g1.platformSessions['hy4|Hy4-flash'], undefined);
   assert.equal(out.sessions.g1.platformSessions['zai|glm-4.7-flash'], undefined);
   assert.equal(out.sessions.g1.platformSessions['chatglm|glm-5.4'].conversationId, 'GLM-1');
   assert.equal(out.sessions.g1.messageCount, 3);
   // g2: 只有旧槽位 → 清空
   assert.equal(out.sessions.g2.aiProvider, 'amd');
-  assert.equal(out.sessions.g2.aiModel, 'DeepSeek-V4.1-Flash');
+  assert.equal(out.sessions.g2.aiModel, 'GLM-5.3-Flash');
   assert.deepEqual(out.sessions.g2.platformSessions, {});
   // g3: 规范 AMD 槽位原样保留（含 dialog）
   assert.deepEqual(out.sessions.g3.platformSessions['amd|DeepSeek-V4.1-Flash'].dialog, [{ role: 'user', content: '保留' }]);
@@ -216,9 +216,9 @@ test('migrateState：schema v2 迁移丢旧槽位、归一 aiProvider/aiModel/gr
   assert.equal(out.sessions.g4.platformSessions['qianwen-web|tongyi-qwen38-flash-model'].sessionId, 'Q1');
   // groupSettings：hy4/zai → amd + 默认模型
   assert.equal(out.groupSettings.g1.provider, 'amd');
-  assert.equal(out.groupSettings.g1.model, 'DeepSeek-V4.1-Flash');
+  assert.equal(out.groupSettings.g1.model, 'GLM-5.3-Flash');
   assert.equal(out.groupSettings.g2.provider, 'amd');
-  assert.equal(out.groupSettings.g2.model, 'DeepSeek-V4.1-Flash');
+  assert.equal(out.groupSettings.g2.model, 'GLM-5.3-Flash');
   assert.equal(out.groupSettings.g2.enabled, false);
   assert.equal(out.groupSettings.g4.provider, 'qianwen-web');
   // 手写/残缺的 groupSettings（缺 provider/model/thinking/enabled）补全为跟随全局、启用
@@ -230,7 +230,7 @@ test('migrateState：schema v2 迁移丢旧槽位、归一 aiProvider/aiModel/gr
   assert.equal(messy.groupSettings.gy.provider, 'auto');
   assert.equal(messy.groupSettings.gy.enabled, false);
   assert.equal(messy.groupSettings.gy.model, '');
-  assert.equal(messy.sessions.gs.aiModel, 'DeepSeek-V4.1-Flash');
+  assert.equal(messy.sessions.gs.aiModel, 'GLM-5.3-Flash');
   assert.equal(messy.sessions.gs.platformSessions['amd|Hy4-flash'], undefined, '旧模型名挂在 amd| 下的槽位也清理');
   assert.ok(messy.sessions.gs.platformSessions['amd|DeepSeek-V4.1-Flash']);
   // 输入不被修改（纯函数）
@@ -242,7 +242,7 @@ test('migrateState：schema v2 迁移丢旧槽位、归一 aiProvider/aiModel/gr
   const merged = mergeStates({ sessions: { gm: { aiProvider: 'zai', aiModel: 'glm-4.7-flash', platformSessions: { 'zai|glm-4.7-flash': { dialog: [] } } } } }, {});
   assert.equal(merged.schemaVersion, 2);
   assert.equal(merged.sessions.gm.aiProvider, 'amd');
-  assert.equal(merged.sessions.gm.aiModel, 'DeepSeek-V4.1-Flash');
+  assert.equal(merged.sessions.gm.aiModel, 'GLM-5.3-Flash');
   assert.equal(merged.sessions.gm.platformSessions['zai|glm-4.7-flash'], undefined);
 });
 

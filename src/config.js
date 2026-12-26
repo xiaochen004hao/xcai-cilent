@@ -2,7 +2,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { AMD_DEFAULT_MODEL, AMD_FALLBACK_MODEL, AMD_DEFAULT_BASE, normalizeThinkingLevel } from './providers.js';
+import { AMD_DEFAULT_MODEL, AMD_FALLBACK_CHAIN, AMD_DEFAULT_BASE, normalizeAmdModel, normalizeThinkingLevel } from './providers.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT = path.resolve(__dirname, '..');
@@ -48,7 +48,7 @@ loadDotEnv();
 
 /**
  * 默认配置：
- *  - 主模型默认 AMD GPU Cloud（DeepSeek-V4.1-Flash），GLM-5.3-Flash 仅作自动降级；
+ *  - 主模型默认 AMD GPU Cloud GLM-5.3-Flash，自动降级链 DeepSeek-V4.1-Flash → Hy4.1-flash；
  *  - 网页通道（chatglm / qianwen-web / yuanbao-web）只能在控制台按群手动选择；
  *  - 思考档位默认最低档 fast。
  */
@@ -67,7 +67,7 @@ const defaults = {
   chatglmRefreshToken: process.env.CHATGLM_REFRESH_TOKEN || '',
   chatglmCookieString: process.env.CHATGLM_COOKIE_STRING || '',
 
-  // AMD GPU Cloud（OpenAI 兼容 API）：DeepSeek-V4.1-Flash（默认）+ GLM-5.3-Flash（自动降级）
+  // AMD GPU Cloud（OpenAI 兼容 API）：GLM-5.3-Flash（默认主模型）+ DeepSeek-V4.1-Flash → Hy4.1-flash（自动降级）
   // key 在 https://developer.amd.com.cn 创建；旧变量 HY4_API_KEY / XCAI_HY4_BASE 仍只读兼容
   amdApiKey: process.env.XCAI_AMD_API_KEY || process.env.HY4_API_KEY || process.env.XCAI_HY4_API_KEY || '',
   amdBase: process.env.XCAI_AMD_BASE || process.env.XCAI_HY4_BASE || AMD_DEFAULT_BASE,
@@ -77,8 +77,11 @@ const defaults = {
   amdMinIntervalMs: Number(process.env.XCAI_AMD_MIN_INTERVAL_MS || 800),
   amdMaxRetries: Number(process.env.XCAI_AMD_MAX_RETRIES || 2),
   // 自动降级模型链（AMD 内部，按顺序尝试；逗号分隔）
-  amdFallbackModels: (process.env.XCAI_AMD_FALLBACK_MODELS || AMD_FALLBACK_MODEL)
+  amdFallbackModels: (process.env.XCAI_AMD_FALLBACK_MODELS || AMD_FALLBACK_CHAIN.join(','))
     .split(',').map((s) => s.trim()).filter(Boolean),
+  // 粘性降级窗口（ms）：主模型繁忙/异常降级成功后，接下来这段时间该会话直接走降级模型，
+  // 不再每轮先撞一次繁忙的主模型（0 = 关闭，每轮都先试主模型）
+  amdFallbackStickyMs: Number(process.env.XCAI_AMD_FALLBACK_STICKY_MS ?? 90000),
 
   historyLimit: 50,          // 仅首轮注入的历史条数（之后由模型会话维护）
   historyChars: 2500,        // 首轮历史的总字符上限，避免几百条刷屏把提示词冲淡
@@ -174,13 +177,32 @@ const defaults = {
   },
   // 同一波消息的合并窗口（毫秒）：Kuke 把「文字 + 图片」拆成两条事件同时发，
   // 留一点时间攒成一轮，图片才能和那句"看看这个图"一起交给模型。设 0 关闭。
-  batchMs: Number(process.env.XCAI_BATCH_MS ?? 400) || 0,
+  // 消息防抖合批：每来一条新消息就再等 batchMs（默认 2s）看有没有后续；直到安静这么久才提交，
+  // 多条按原格式一起给模型（0 = 关闭）。batchMaxWaitMs 是防刷屏饿死的硬上限（默认 30s，0 = 不限）。
+  batchMs: Number(process.env.XCAI_BATCH_MS ?? 2000) || 0,
+  batchMaxWaitMs: Number(process.env.XCAI_BATCH_MAX_WAIT_MS ?? 30000) || 0,
+  // 低活跃群聊节流（每群独立状态）：默认开启。频率低时先把消息攒着不请求模型；
+  // 触发条件：1 分钟内 ≥ throttleBurstCount 条真人消息 / 消息里含 XCAI 等字样 / 直接交互（进群、戳一戳、按钮）。
+  // 触发后进入活跃期，活跃期内正常响应；连续 throttleIdleMs（默认 6 分 7 秒 = 367000ms）没有真人消息 → 回到节流模式。
+  throttleEnabled: process.env.XCAI_THROTTLE !== 'false',
+  throttleIdleMs: Number(process.env.XCAI_THROTTLE_IDLE_MS ?? 367000),
+  throttleBurstWindowMs: Number(process.env.XCAI_THROTTLE_BURST_WINDOW_MS ?? 60000),
+  throttleBurstCount: Number(process.env.XCAI_THROTTLE_BURST_COUNT ?? 2),
+  // 群友在接话：节流模式下，如果群里最近一条消息是机器人自己发的（群友像在回复 XCAI），
+  // 且距那条消息不超过这个时长（默认 30 分钟，与活跃期 6 分 7 秒无关），单条也继续响应。
+  throttleFollowupWindowMs: Number(process.env.XCAI_THROTTLE_FOLLOWUP_WINDOW_MS ?? 1800000),
 
   // 注意：**必须在 loadConfig() 里算**（见下方 stateFile）。
   stateFile: '',
 };
 
 /** 读取 config.json（若存在）并与默认值合并；环境变量优先级更高 */
+function normalizeMainProviderForModel(input) {
+  const s = String(input ?? '').trim().toLowerCase();
+  if (!s || ['amd','hy4','zai','z.ai'].includes(s)) return 'amd';
+  return s;
+}
+
 export function loadConfig(overrides = {}) {
   const configFile = path.join(ROOT, 'config.json');
   let fileConfig = {};
@@ -209,6 +231,12 @@ export function loadConfig(overrides = {}) {
     XCAI_KUKE_PASSWORD: 'kukePassword',
     XCAI_LOG_LEVEL: 'logLevel',
     XCAI_BATCH_MS: 'batchMs',
+    XCAI_BATCH_MAX_WAIT_MS: 'batchMaxWaitMs',
+    XCAI_THROTTLE: 'throttleEnabled',
+    XCAI_THROTTLE_IDLE_MS: 'throttleIdleMs',
+    XCAI_THROTTLE_BURST_WINDOW_MS: 'throttleBurstWindowMs',
+    XCAI_THROTTLE_BURST_COUNT: 'throttleBurstCount',
+    XCAI_THROTTLE_FOLLOWUP_WINDOW_MS: 'throttleFollowupWindowMs',
     XCAI_RATE_LIMIT_COOLDOWN_MS: 'rateLimitCooldownMs',
     XCAI_RATE_LIMIT_MAX_COOLDOWN_MS: 'rateLimitMaxCooldownMs',
     XCAI_KUKE_MAX_RECONNECT: 'kukeMaxReconnectAttempts',
@@ -234,6 +262,7 @@ export function loadConfig(overrides = {}) {
     XCAI_AMD_MIN_INTERVAL_MS: 'amdMinIntervalMs',
     XCAI_AMD_MAX_RETRIES: 'amdMaxRetries',
     XCAI_AMD_FALLBACK_MODELS: 'amdFallbackModels',
+    XCAI_AMD_FALLBACK_STICKY_MS: 'amdFallbackStickyMs',
     XCAI_QIANWEN_BASE: 'qianwenBase',
     XCAI_QIANWEN_MODEL: 'qianwenModel',
     XCAI_QIANWEN_GROUP_ID: 'qianwenGroupId',
@@ -279,6 +308,14 @@ export function loadConfig(overrides = {}) {
   }
   merged.chatglmNetworking = merged.chatglmNetworking !== false;
   merged.isNetworking = merged.chatglmNetworking; // 兼容别名（旧调用/旧控制台字段）
+  if (typeof merged.throttleEnabled === 'string') {
+    merged.throttleEnabled = !/^(false|0|no|off)$/i.test(merged.throttleEnabled.trim());
+  }
+  merged.throttleEnabled = merged.throttleEnabled !== false;
+  if (!Number.isFinite(merged.throttleIdleMs) || merged.throttleIdleMs < 0) merged.throttleIdleMs = 367000;
+  if (!Number.isFinite(merged.throttleBurstWindowMs) || merged.throttleBurstWindowMs <= 0) merged.throttleBurstWindowMs = 60000;
+  if (!Number.isFinite(merged.throttleBurstCount) || merged.throttleBurstCount < 1) merged.throttleBurstCount = 2;
+  if (!Number.isFinite(merged.throttleFollowupWindowMs) || merged.throttleFollowupWindowMs < 0) merged.throttleFollowupWindowMs = 1800000;
 
   // 思考档位归一（未知值回落到最低档 fast）
   merged.thinking = normalizeThinkingLevel(merged.thinking) || 'fast';
@@ -287,9 +324,9 @@ export function loadConfig(overrides = {}) {
   if (typeof merged.amdFallbackModels === 'string') {
     merged.amdFallbackModels = merged.amdFallbackModels.split(',').map((s) => s.trim()).filter(Boolean);
   }
-  if (!Array.isArray(merged.amdFallbackModels)) merged.amdFallbackModels = [AMD_FALLBACK_MODEL];
+  if (!Array.isArray(merged.amdFallbackModels)) merged.amdFallbackModels = [...AMD_FALLBACK_CHAIN];
   merged.amdFallbackModels = merged.amdFallbackModels.map((s) => String(s || '').trim()).filter(Boolean);
-  if (!merged.amdFallbackModels.length) merged.amdFallbackModels = [AMD_FALLBACK_MODEL];
+  if (!merged.amdFallbackModels.length) merged.amdFallbackModels = [...AMD_FALLBACK_CHAIN];
 
   // 宣传卡片 JSON 覆盖（XCAI_BOT_CARD / XCAI_TEST_GROUP_CARD，写坏 JSON 只告警用默认）
   for (const [envKey, key] of [['XCAI_BOT_CARD', 'botCard'], ['XCAI_TEST_GROUP_CARD', 'testGroupCard']]) {
@@ -357,7 +394,7 @@ export function loadConfig(overrides = {}) {
   }
 
   // 环境变量都是字符串，这里统一把数值/布尔字段转成正确类型
-  for (const key of ['historyLimit', 'historyChars', 'maxToolRounds', 'echoLimit', 'echoWindowMs', 'guardCooldownMs', 'batchMs', 'rateLimitCooldownMs', 'rateLimitMaxCooldownMs', 'kukeMaxReconnectAttempts', 'kukeReconnectMaxDelayMs', 'kukeProbeIntervalMs', 'multiMsgDelayMs', 'consolePort', 'stateSyncIntervalMs', 'amdTimeout', 'amdConcurrency', 'amdMinIntervalMs', 'amdMaxRetries', 'qianwenTimeout', 'yuanbaoTimeout']) {
+  for (const key of ['historyLimit', 'historyChars', 'maxToolRounds', 'echoLimit', 'echoWindowMs', 'guardCooldownMs', 'batchMs', 'batchMaxWaitMs', 'throttleIdleMs', 'throttleBurstWindowMs', 'throttleBurstCount', 'throttleFollowupWindowMs', 'rateLimitCooldownMs', 'rateLimitMaxCooldownMs', 'kukeMaxReconnectAttempts', 'kukeReconnectMaxDelayMs', 'kukeProbeIntervalMs', 'multiMsgDelayMs', 'consolePort', 'stateSyncIntervalMs', 'amdTimeout', 'amdConcurrency', 'amdMinIntervalMs', 'amdMaxRetries', 'amdFallbackStickyMs', 'qianwenTimeout', 'yuanbaoTimeout']) {
     if (merged[key] !== undefined) {
       const n = Number(merged[key]);
       if (Number.isFinite(n)) merged[key] = n;
@@ -370,6 +407,10 @@ export function loadConfig(overrides = {}) {
   if (!Number.isFinite(merged.amdConcurrency) || merged.amdConcurrency < 1) merged.amdConcurrency = 1;
   if (!Number.isFinite(merged.amdMinIntervalMs) || merged.amdMinIntervalMs < 0) merged.amdMinIntervalMs = 800;
   if (!Number.isFinite(merged.amdMaxRetries) || merged.amdMaxRetries < 0) merged.amdMaxRetries = 2;
+  // 旧 .env 里 XCAI_MODEL 还写着网页模型名（glm-5.4 等）时，主提供方是 AMD/自动就换回默认 AMD 模型；
+  // 否则会拿 glm-5.4 去请求 AMD 接口必失败
+  if ((normalizeMainProviderForModel(merged.mainProvider)) === 'amd') merged.model = normalizeAmdModel(merged.model);
+  if (!Number.isFinite(merged.amdFallbackStickyMs) || merged.amdFallbackStickyMs < 0) merged.amdFallbackStickyMs = 90000;
   if (typeof merged.guardRewrite === 'string') {
     merged.guardRewrite = !/^(false|0|no|off)$/i.test(merged.guardRewrite.trim());
   }

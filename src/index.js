@@ -6,7 +6,7 @@ export {
   normalizeThinkingLevel, THINKING_ALIASES, reasoningParamsForModel,
 } from './ai.js';
 export {
-  AMD_DEFAULT_MODEL, AMD_FALLBACK_MODEL, AMD_DEFAULT_BASE, AMD_CATALOG,
+  AMD_DEFAULT_MODEL, AMD_FALLBACK_MODEL, AMD_FALLBACK_CHAIN, AMD_DEFAULT_BASE, AMD_CATALOG,
   PROVIDERS, PROVIDER_IDS, normalizeProviderId, providerDescriptor, providerLabel,
   isAutoFallbackProvider, providerSupportsVision, providerHasBuiltinNetworking, isWebProvider,
 } from './providers.js';

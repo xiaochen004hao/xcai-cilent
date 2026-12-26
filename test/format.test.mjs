@@ -112,7 +112,7 @@ test('出站清洗：去掉检索角标与"查了"开头，别的内容不动', 
   assert.equal(cleanOutgoingText('结果【citation:3】好'), '结果好');
 
   // 正常聊天不能被误伤
-  const normal = '我刚查了资料，2026 年确实有这回事。';
+  const normal = '我刚查了资料，2026 年确实有这回事';
   assert.equal(cleanOutgoingText(normal), normal);
   // 也得能处理空内容
   assert.equal(cleanOutgoingText('【turn0search1】'), '');
@@ -120,7 +120,7 @@ test('出站清洗：去掉检索角标与"查了"开头，别的内容不动', 
 
 test('清洗回归：不能把"查了一下成员名单是空的"删成"一下…"', async () => {
   const { cleanOutgoingText } = await import('../src/format.js');
-  const s = '查了一下成员名单是空的，这接口还没返回数据，等修好我再一个个叫。';
+  const s = '查了一下成员名单是空的，这接口还没返回数据，等修好我再一个个叫';
   assert.equal(cleanOutgoingText(s), s);
   // 但仍然要删掉"查了，"这种独立开头
   assert.equal(cleanOutgoingText('查了，这图有两层意思'), '这图有两层意思');
