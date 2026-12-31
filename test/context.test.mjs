@@ -9,7 +9,7 @@ import { GLMBackend } from '../src/ai.js';
 import { createToolRunner } from '../src/tools.js';
 
 const quietBot = (over = {}) => {
-  const bot = new XCAIBot({ chatDriver: 'demo', botKey: 'BOT_test', thinking: 'fast', ...over });
+  const bot = new XCAIBot({ chatDriver: 'demo', botKey: 'BOT_test', thinking: 'fast', mainProvider: 'chatglm', chatglmRefreshToken: 'test-token', ...over });
   bot.log.info = () => {};
   bot.log.warn = () => {};
   bot.log.debug = () => {};

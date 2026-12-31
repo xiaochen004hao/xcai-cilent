@@ -1,4 +1,5 @@
 import WebSocket from 'ws';
+import { isPrivateUrl } from './net-guard.js';
 import { readFile } from 'node:fs/promises';
 import { createHash, randomBytes } from 'node:crypto';
 import path from 'node:path';
@@ -931,6 +932,7 @@ export class KukeDriver {
     if (!this._imageCache) this._imageCache = new Map();
     const hit = this._imageCache.get(key);
     if (hit && Date.now() - hit.at < 30 * 60 * 1000) return hit.url;
+    if (isPrivateUrl(key)) throw new Error('不允许下载内网地址');
     let res;
     try {
       res = await this._fetch(key, { signal: AbortSignal.timeout(15000), redirect: 'follow' });

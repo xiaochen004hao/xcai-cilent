@@ -12,7 +12,7 @@
  *    环境/凭证只读且密钥脱敏
  *  - 日志：最近日志 + SSE 实时流；state 导出/导入 + 与云端（Render）同步端点 POST /api/state/sync
  *
- * 静态 UI 位于 src/console-ui/（index.html / app.css / app.js），由本文件直接托管。
+ * 静态 UI 是单文件 src/console-ui/index.html（源码在 console-web/，改完运行其中的 npm run build），由本文件直接托管。
  * 默认只监听 127.0.0.1。要让 Render 连进来需设 XCAI_CONSOLE_HOST=0.0.0.0 并用隧道/反代暴露，
  * 同时配置 XCAI_STATE_SYNC_TOKEN（同步端点只认这个 token 或控制台登录态）。
  */
@@ -42,8 +42,6 @@ const BODY_LIMIT = 6 * 1024 * 1024; // 6MB：够导入整个 state
 const STATIC_FILES = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/index.html': ['index.html', 'text/html; charset=utf-8'],
-  '/app.css': ['app.css', 'text/css; charset=utf-8'],
-  '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
 };
 
 function safeEqual(a, b) {
@@ -59,7 +57,10 @@ function parseCookies(req) {
   for (const part of raw.split(';')) {
     const i = part.indexOf('=');
     if (i < 0) continue;
-    out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+    const value = part.slice(i + 1).trim();
+    // 坏的 %xx 编码会让 decodeURIComponent 抛错（别的站点种的 Cookie 也会带过来），按原样保留
+    try { out[part.slice(0, i).trim()] = decodeURIComponent(value); }
+    catch { out[part.slice(0, i).trim()] = value; }
   }
   return out;
 }
@@ -706,7 +707,7 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
     }
     log('info', `控制台登录成功（${ip}）`);
     return sendJson(res, 200, { ok: true }, {
-      'Set-Cookie': `${COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${7 * 24 * 3600}`,
+      'Set-Cookie': `${COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${7 * 24 * 3600}${req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : ''}`,
     });
   }
 
@@ -754,7 +755,13 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
       const [file, type] = STATIC_FILES[pathname];
       try {
         const body = readFileSync(path.join(UI_DIR, file));
-        res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'no-store' });
+        res.writeHead(200, {
+          'Content-Type': type,
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'X-Frame-Options': 'DENY',
+          'Referrer-Policy': 'no-referrer',
+        });
         res.end(body);
       } catch {
         res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -1071,6 +1078,8 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
         if (content.length > 8000) return sendJson(res, 400, { ok: false, error: '内容过长（≤8000）' });
         try {
           await bot.driver.sendMessage(cid, content);
+          // 人工代发也算“机器人说过话”：群友接话时节流模式能正常响应
+          bot.sessions.get(cid)?._noteBotMessage?.();
           log('info', `控制台以机器人身份向群 ${cid} 发送：${preview(content, 80)}`);
           return sendJson(res, 200, { ok: true });
         } catch (e) {
@@ -1132,9 +1141,8 @@ export function createConsoleServer({ bot, config = bot.config, logger = bot.log
       }
 
       if (action === 'pause') {
-        const s = bot.getSession(cid);
         const paused = body?.paused !== false;
-        s.paused = paused;
+        const s = await bot.setGroupPaused(cid, paused);
         log('info', `控制台${paused ? '暂停' : '恢复'}群 ${cid} 的自动回复`);
         if (!paused) {
           Promise.resolve(s.processPending()).catch((e) => log('warn', `恢复处理失败: ${e.message}`));

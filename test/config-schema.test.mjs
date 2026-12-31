@@ -159,6 +159,7 @@ test('AST 守卫：运行期/前端代码不含旧提供方字样（迁移别名
     }
   };
   await walk('src');
+  await walk('console-web/src'); // 控制台扫源码（console-ui/index.html 是压缩后的构建产物）
   const allowed = new Set([
     path.normalize('src/providers.js'),
     path.normalize('src/state-migrate.js'),
@@ -166,7 +167,7 @@ test('AST 守卫：运行期/前端代码不含旧提供方字样（迁移别名
     path.normalize('src/bot.js'), // 仅迁移注释 / 兼容别名
     path.normalize('src/ai.js'), // normalizeMainProvider 注释
     path.normalize('src/statesync.js'),
-    path.normalize('src/statesync.js'),
+    path.normalize('src/console-ui/index.html'),
   ]);
   // 新 AMD 模型 Hy4.1-flash 名字里带 Hy4，检查旧提供方字样前先把它剔掉
   const stripNewModels = (t) => t.replace(/Hy4\.1-flash/gi, '');
@@ -176,7 +177,7 @@ test('AST 守卫：运行期/前端代码不含旧提供方字样（迁移别名
     assert.doesNotMatch(text, /\b(zai|hy4|ZaiBackend|Hy4Backend|OpenAICompatBackend)\b/i, `${f} 不应残留旧提供方字样`);
   }
   // 控制台 UI 与 API 层尤其不能出现
-  for (const f of ['src/console.js', 'src/console-ui/app.js', 'src/console-ui/index.html', 'src/cli.js', 'src/config-schema.js', 'src/group-profiles.js', 'src/openai-compat.js', 'src/api-limiter.js']) {
+  for (const f of ['src/console.js', 'console-web/src/App.tsx', 'console-web/src/lib/demo.ts', 'src/cli.js', 'src/config-schema.js', 'src/group-profiles.js', 'src/openai-compat.js', 'src/api-limiter.js']) {
     const text = stripNewModels(await readFile(f, 'utf8'));
     assert.doesNotMatch(text, /zai|hy4|Z\.AI/i, `${f} 不应出现旧提供方字样`);
   }

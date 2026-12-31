@@ -7,7 +7,7 @@
 > - **自动降级**：主模型 429/模型满载/鉴权/超时/5xx/网络异常时，用**同一个 AMD Key** 按 `DeepSeek-V4.1-Flash → Hy4.1-flash` 顺序顶一轮；主模型与降级模型共享同一个串行限流队列（`src/api-limiter.js`），429 时整条通道一起暂停。**只有 AMD API 模型参与自动降级**。
 > - **网页通道**：GLM 网页版（chatglm）/ 千问国内版（qianwen-web）/ 腾讯元宝（yuanbao-web）只能在控制台**按群手动选择**，也可用 `XCAI_MAIN_PROVIDER` 指定为全局主通道，但绝不进入自动降级。
 > - **状态 schema v2**：`state.json` 带 `schemaVersion: 2`；启动/同步/导入旧 state 时自动迁移（详见「状态迁移」）。
-> - **控制台**：`src/console.js`（HTTP API + SSE）+ `src/console-ui/`（深色高端前端，`index.html` / `app.css` / `app.js`）。
+> - **控制台**：`src/console.js`（HTTP API + SSE）+ `src/console-ui/index.html`（单文件前端，支持深浅色与手机；源码在 `console-web/`）。
 
 ---
 
@@ -18,7 +18,7 @@ npm install
 cp .env.example .env      # 填入 XCAI_AMD_API_KEY 与 XCAI_BOT_KEY
 npm start                 # 云端：KukeChat WebSocket + AMD GPU Cloud
 npm run demo -- "小明：@XCAI 你好"   # 本地一句话测试
-npm test                  # 全部单测（259 用例，不写生产 .state）
+npm test                  # 全部单测（301 用例，不写生产 .state）
 ```
 
 要求 Node.js ≥ 18。
@@ -121,7 +121,9 @@ npm test                  # 全部单测（259 用例，不写生产 .state）
 
 ## 运行期控制台
 
-- 入口：`src/console.js`（HTTP API + SSE，零外部依赖）+ `src/console-ui/index.html|app.css|app.js`（深色高端界面，ES Module，无构建步骤）。
+- **安全**：`:[>runPython` 在独立子进程沙箱里执行（空环境变量、禁用 JS 桥接、超时强杀）；Node 20+ 额外启用权限模型限制读写磁盘（Node 18 无此层）。
+
+- 入口：`src/console.js`（HTTP API + SSE，零外部依赖）+ `src/console-ui/index.html`（React + Tailwind 构建出的单文件，运行时无需构建；改界面请编辑 `console-web/src` 后执行 `cd console-web && npm install && npm run build`）。
 - 默认只监听 `127.0.0.1`；云端可用 `XCAI_CONSOLE=1` 把它挂到平台公网端口（`/healthz` 仍回健康 JSON），**务必设强密码**。
 - 登录：`XCAI_CONSOLE_PASSWORD`，未设则每次启动随机生成并打印在启动日志；Cookie 会话 7 天有效。
 
@@ -161,7 +163,7 @@ npm test                  # 全部单测（259 用例，不写生产 .state）
 | `POST /api/state/sync-now` / `POST /api/state/sync` | 手动立即同步 / 给云端同步端点用（认 `x-sync-token` 或登录态） |
 | `POST /api/driver/reconnect` | 触发 WS 驱动重连 |
 
-不登录可用：`GET /`（控制台静态页）、`/app.css`、`/app.js`、`POST /api/login`、`POST /api/logout`、`POST /api/state/sync`（需 sync token）。
+不登录可用：`GET /`（控制台静态页）、`POST /api/login`、`POST /api/logout`、`POST /api/state/sync`（需 sync token）。
 
 ### 运行期观测数据
 
@@ -262,7 +264,7 @@ src/
   state-migrate.js  状态 schema v2 迁移（纯函数、幂等）
   statesync.js      state 合并与远端同步（合并前先迁移）
   console.js        控制台 HTTP API + SSE（静态 UI 从 console-ui/ 托管）
-  console-ui/       前端静态资源：index.html / app.css / app.js
+  console-ui/       前端构建产物：index.html（源码在 console-web/）
   kuke.js           KukeChat 驱动（Bot API + WebSocket + 重连 + 上下文/成员/群文件/社区接口）
   chatglm/          GLM 网页协议客户端（凭证池、会话、流式解析、图片上传）
   qianwen-web.js    千问国内版客户端（Cookie + XSRF，SSE）

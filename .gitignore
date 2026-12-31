@@ -4,3 +4,5 @@ node_modules/
 .state/
 test/.state/
 test/.state-tmp-*/
+console-web/node_modules/
+console-web/dist/

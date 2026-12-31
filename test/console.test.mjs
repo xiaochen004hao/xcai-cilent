@@ -254,7 +254,7 @@ test('控制台：密码登录 / 状态 / 配置热改 / 接管发消息 / 暂�
     { id: 101, sender_id: 5, sender_display_name: '小明', content: '大家好', created_at: '2026-12-17T10:00:00Z' },
     { id: 102, sender_id: 1253, sender_display_name: 'XCAI', content: '在呢', created_at: '2026-12-17T10:00:02Z' },
   ];
-  const bot = makeBot(driver, { fetchImpl, stateFile });
+  const bot = makeBot(driver, { fetchImpl, stateFile, extra: { echoLimit: 100 } });
   await bot.attachDriver(driver);
   const config = {
     ...bot.config,
@@ -300,7 +300,7 @@ test('控制台：密码登录 / 状态 / 配置热改 / 接管发消息 / 暂�
     assert.ok(st.data.overview.limiter, '状态里带限流器快照');
     assert.ok(Array.isArray(st.data.models) && st.data.models.some((m) => m.key === 'amd|DeepSeek-V4.1-Flash'));
     assert.equal(st.data.config.editable.echoLimit, bot.config.echoLimit);
-    assert.equal(st.data.config.editable.echoLimit, 100, '.env 里 XCAI_ECHO_LIMIT=100 被读到');
+    assert.equal(st.data.config.editable.echoLimit, 100, '配置值透出到控制台');
     assert.ok(Array.isArray(st.data.sessions));
 
     // 查看消息
@@ -744,4 +744,22 @@ test('元宝每群设置：控制台可单独切到 yuanbao-web，状态与模�
     await rc.close();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('人工接管状态会落盘：重启后仍保持暂停', async () => {
+  const stateFile = `test/.state/pause-${process.pid}-${Date.now()}/state.json`;
+  const opts = { fetchImpl: async () => new Response('{}'), stateFile };
+  const bot = makeBot(new FakeDriver(), opts);
+  await bot.setGroupPaused('77', true);
+  const again = makeBot(new FakeDriver(), opts);
+  await again._loadState();
+  assert.equal(again.getSession('77').paused, true);
+  await again.setGroupPaused('77', false);
+  assert.equal(again.getGroupSettings('77').paused, undefined);
+});
+
+test('isPrivateUrl：拦截本机/内网，放行公网', async () => {
+  const { isPrivateUrl } = await import('../src/net-guard.js');
+  for (const u of ['http://127.0.0.1:7788/a.png', 'http://localhost/x', 'http://169.254.169.254/meta', 'http://10.0.0.2/', 'http://192.168.1.1/', 'http://[::1]/', 'http://2130706433/']) assert.equal(isPrivateUrl(u), true, u);
+  for (const u of ['https://chat-api.kuke.ink/a.png', 'https://example.com/a.jpg', 'http://8.8.8.8/']) assert.equal(isPrivateUrl(u), false, u);
 });

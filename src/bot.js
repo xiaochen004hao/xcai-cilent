@@ -1,4 +1,5 @@
 import { loadConfig, loadSystemPrompt, loadToolDefinitions, promptFingerprint, loadFallbackLines, loadPromoText, loadRateLimitLines } from './config.js';
+import { isPrivateUrl } from './net-guard.js';
 import { createBackend, GLMBackend, normalizeThinkingLevel, normalizeMainProvider } from './ai.js';
 import { OpenAICompatClient } from './openai-compat.js';
 import { QianwenWebClient, qianwenModelLabel } from './qianwen-web.js';
@@ -1850,7 +1851,21 @@ export class XCAIBot {
       model: String(raw.model || '').trim().slice(0, 60),
       thinking: normalizeThinkingLevel(raw.thinking) || '',
       updatedAt: raw.updatedAt || '',
+      ...(raw.paused === true ? { paused: true } : {}),
     };
+  }
+
+  /** 控制台接管/恢复某群：写进 groupSettings 落盘，重启和切换模型都不丢 */
+  async setGroupPaused(cid, paused) {
+    const id = String(cid);
+    const session = this.getSession(id);
+    session.paused = Boolean(paused);
+    this.state.groupSettings = {
+      ...(this.state.groupSettings || {}),
+      [id]: { ...this.getGroupSettings(id), paused: Boolean(paused), updatedAt: new Date().toISOString() },
+    };
+    await this.saveState();
+    return session;
   }
 
   /** 解析某群实际生效的提供方/模型/思考档位（未单独设置就跟随全局） */
@@ -2098,7 +2113,7 @@ export class Session {
     this.pending = [];      // 待处理消息（Scratch: 数据 + 有新消息）
     this.processing = false;
     // 控制台接管：暂停自动回复（消息照常进 pending，界面可见；手动恢复后一起补处理）
-    this.paused = false;
+    this.paused = bot?.getGroupSettings?.(conversationId).paused === true;
     // 最近发出的消息 id（供 :[>recall 撤回「刚发的那条」用）
     this.lastSentIds = [];
     this.messageCount = 0;
@@ -3537,6 +3552,10 @@ export class Session {
       let mime = '';
       for (const candidate of candidates) {
         try {
+          if (isPrivateUrl(candidate) && !candidate.startsWith(String(this.bot.config.kukeApiBase || 'https://chat-api.kuke.ink'))) {
+            this.log.warn(`拒绝下载内网地址图片: ${shorten(candidate)}`);
+            continue;
+          }
           const res = await fetch(candidate, {
             headers: this._mediaHeaders(candidate),
             signal: AbortSignal.timeout(15000),
@@ -3622,7 +3641,7 @@ export class Session {
     try {
       const host = new URL(url).hostname;
       const apiHost = new URL(this.bot.config.kukeApiBase || 'https://chat-api.kuke.ink').hostname;
-      if (host === apiHost || host.endsWith('kuke.ink')) {
+      if (host === apiHost || host === 'kuke.ink' || host.endsWith('.kuke.ink')) {
         if (this.bot.config.botKey) headers.Authorization = `Bot ${this.bot.config.botKey}`;
       }
       headers.Referer = `https://${host}/`;

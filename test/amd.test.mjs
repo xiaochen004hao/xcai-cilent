@@ -712,9 +712,8 @@ test('控制台：模型目录含 AMD 三模型（GLM 默认 / DS→Hy4.1-flash 
     assert.equal(home.status, 200);
     const html = await home.text();
     assert.match(home.headers.get('content-type'), /text\/html/);
-    assert.match(html, /app\.js/);
-    assert.equal((await fetch(base + '/app.css')).status, 200);
-    assert.equal((await fetch(base + '/app.js')).status, 200);
+    assert.match(html, /<div id="root">/);
+    assert.doesNotMatch(html, /<script[^>]+src=/, '单文件构建，不再有外链脚本');
 
     await call('/api/login', { method: 'POST', body: { password: 'pw' } });
     const st = await call('/api/status');
